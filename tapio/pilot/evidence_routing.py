@@ -36,7 +36,7 @@ PURPOSE = re.compile(r"\b(paytrail|payment purpose|recipient)\b", re.I)
 STOP = set(
     (
         "when does did my the a an in on of for from to i have do is any find "
-        "show me what which end ends start starts date dates contract "
+        "show me what which end ends ending start starts date dates contract "
         "electricity invoice invoices receipt receipts email gmail message "
         "messages agreement payment purpose after before since"
     ).split()
@@ -187,6 +187,8 @@ def local_evidence(question):
                     "classification": evidence.source_classification,
                     "excerpt": evidence.body[:1600],
                     "reference": evidence.external_message_id,
+                    "message_link": "https://mail.google.com/mail/u/0/#all/"
+                    + evidence.external_message_id,
                     "content_hash": evidence.content_hash,
                 }
             )
@@ -290,6 +292,26 @@ def needs_gmail_auth(exc):
     return any(needs_gmail_auth(child) for child in getattr(exc, "exceptions", ()))
 
 
+def gmail_api_disabled(exc):
+    return str(exc) == "GMAIL_API_DISABLED" or any(
+        gmail_api_disabled(child) for child in getattr(exc, "exceptions", ())
+    )
+
+
+def gmail_failure_reason(exc):
+    if gmail_api_disabled(exc):
+        return (
+            "The Gmail API is disabled or has not been enabled in the Google Cloud project "
+            "used by Tapio. Enable the Gmail API in that project and retry; "
+            "reconnecting Gmail will not fix this configuration issue."
+        )
+    if needs_gmail_auth(exc):
+        return (
+            "Gmail authorization needs reconnecting; renew the read-only authorization and retry."
+        )
+    return "The Gmail lookup could not complete; check the connection and retry."
+
+
 async def gmail_lookup(search, audit_dir):
     async with asyncio.timeout(75), gmail_session() as session:
         registry = Registry(audit_path=audit_dir / "gmail-tools.jsonl")
@@ -298,8 +320,8 @@ async def gmail_lookup(search, audit_dir):
             found = await registry.call("gmail_search_messages", search.model_dump(mode="json"))
             if not found["ok"]:
                 raise ValueError(found["error"]["code"])
-            selected = found["data"]["items"][:3]
-            limited = found["data"]["more_available"] or len(found["data"]["items"]) > 3
+            selected = found["data"]["items"][: search.max_results]
+            limited = found["data"]["more_available"]
         else:
             selected = [
                 MessageID.model_validate(item).model_dump(mode="json") for item in search[:3]
@@ -322,6 +344,8 @@ async def gmail_lookup(search, audit_dir):
                     "excerpt": message["body"][:1600],
                     "excerpt_limited": len(message["body"]) > 1600 or message["body_truncated"],
                     "reference": message["message_id"],
+                    "message_link": "https://mail.google.com/mail/u/0/#all/"
+                    + message["message_id"],
                     "content_hash": message["content_hash"],
                     "retrieved_at": message["retrieved_at"],
                     "attachments": [a["filename"] for a in message["attachments"]],
@@ -335,7 +359,7 @@ def accepted_answer(question, records):
     q = question.casefold()
     requested = (
         "end"
-        if re.search(r"\b(end|ends|expire|expires|expiry)\b", q)
+        if re.search(r"\b(end|ends|ending|expire|expires|expiry)\b", q)
         else "start"
         if re.search(r"\b(start|starts|begin|begins)\b", q)
         else None
@@ -564,12 +588,7 @@ async def answer_question(
                     {
                         "label": "Gmail read-only",
                         "status": "authentication required" if auth_required else "unavailable",
-                        "detail": (
-                            "Reconnect the existing Gmail read-only authorization, then retry."
-                            if auth_required
-                            else "Email lookup could not complete. "
-                            "Check the existing Gmail connection and try again."
-                        ),
+                        "detail": gmail_failure_reason(exc),
                     }
                 )
                 limitations.append(

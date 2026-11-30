@@ -30,7 +30,7 @@ def check_scopes(scopes):
 
 def credentials(settings=None, authorize=False):
     import requests
-    from google.auth.exceptions import RefreshError
+    from google.auth.exceptions import RefreshError, TransportError
     from google.auth.transport.requests import Request
     from google.oauth2.credentials import Credentials
     from google_auth_oauthlib.flow import InstalledAppFlow
@@ -45,7 +45,9 @@ def credentials(settings=None, authorize=False):
         if creds and creds.expired and creds.refresh_token:
             try:
                 creds.refresh(Request())
-            except RefreshError:
+            except RefreshError as exc:
+                if getattr(exc, "retryable", False):
+                    raise ToolFailure(ErrorCode.GMAIL_API_FAILURE) from exc
                 if not authorize:
                     raise ToolFailure(ErrorCode.AUTHENTICATION_REQUIRED) from None
                 creds = None
@@ -81,6 +83,16 @@ def credentials(settings=None, authorize=False):
         return creds
     except ToolFailure:
         raise
+    except (TransportError, requests.ConnectionError, requests.Timeout) as exc:
+        raise ToolFailure(ErrorCode.GMAIL_API_FAILURE) from exc
+    except requests.HTTPError as exc:
+        status = exc.response.status_code if exc.response is not None else None
+        code = (
+            ErrorCode.AUTHENTICATION_REQUIRED
+            if status in {400, 401}
+            else ErrorCode.GMAIL_API_FAILURE
+        )
+        raise ToolFailure(code) from exc
     except Exception as exc:
         raise ToolFailure(ErrorCode.AUTHENTICATION_REQUIRED) from exc
 

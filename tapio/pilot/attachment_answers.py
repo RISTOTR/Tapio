@@ -11,7 +11,14 @@ from data_pipeline.documents.detect import parser_for
 from data_pipeline.ingest.documents import extract
 from integrations.gmail.auth import GmailSettings
 from integrations.gmail.models import Download, MessageID
-from tapio.pilot.evidence_routing import gmail_lookup, gmail_query, needs_gmail_auth
+from tapio.pilot.document_text import store_text
+from tapio.pilot.evidence_routing import (
+    gmail_api_disabled,
+    gmail_failure_reason,
+    gmail_lookup,
+    gmail_query,
+    needs_gmail_auth,
+)
 from tapio.pilot.invoice_comparison import document_identity, final_bill_facts
 from tapio.tools.gmail import gmail_session, register_gmail
 from tapio.tools.registry import Registry
@@ -29,7 +36,8 @@ def analyze_download(value):
     raw = path.read_bytes()
     if len(raw) != download.size or hashlib.sha256(raw).hexdigest() != download.sha256:
         raise ValueError("ATTACHMENT_INTEGRITY")
-    if len(PdfReader(io.BytesIO(raw)).pages) > 40:
+    pdf = PdfReader(io.BytesIO(raw))
+    if len(pdf.pages) > 40:
         raise ValueError("ATTACHMENT_PAGE_LIMIT")
     pages = extract(raw)
     provenance = {
@@ -40,6 +48,11 @@ def analyze_download(value):
         "sha256": download.sha256,
         "page_count": len(pages),
     }
+    provenance["text_handle"] = store_text(
+        provenance,
+        [page.extract_text() or "" for page in pdf.pages],
+        directory=GmailSettings().cache / "document-text",
+    )
     try:
         parsed = parser_for(pages).parse(pages)
     except (DocumentError, ValueError):
@@ -48,19 +61,14 @@ def analyze_download(value):
             return [{**provenance, **facts, **document_identity(pages)}], [
                 f"{download.filename}: final bill {facts['total_eur']} EUR; printed totals checked."
             ]
-        text = "\n\n".join(f"Page {n}:\n{p}" for n, p in enumerate(pages, 1))
         return [
             {
                 **provenance,
                 "subject": download.filename,
-                "authority": "Extracted text — numeric fields not validated",
-                "excerpt": text[:12000],
-                "excerpt_limited": len(text) > 12000,
+                "authority": "Extracted document text — account applicability not validated",
+                "document_kind": "GENERAL_DOCUMENT",
             }
-        ], [
-            f"{download.filename}: text extracted, but invoice amounts could not be validated "
-            "for this layout. Images or rotated text may be missing from extraction."
-        ]
+        ], [f"{download.filename}: text extracted from {len(pages)} pages for document analysis."]
     record = {
         **provenance,
         **document_identity(pages),
@@ -175,18 +183,14 @@ async def analyze_attachments(pilot, question, selected):
                         records.extend(found)
                         lines.extend(facts)
                     except Exception as exc:
-                        if needs_gmail_auth(exc):
+                        if needs_gmail_auth(exc) or gmail_api_disabled(exc):
                             raise
                         limits.append(
                             f"{attachment['filename']}: could not validate or extract this PDF. "
-                            "It may require a text version or a supported invoice layout."
+                            "It may require OCR or a readable text version."
                         )
     except Exception as exc:
-        limits.append(
-            "Reconnect Gmail read-only authorization and retry."
-            if needs_gmail_auth(exc)
-            else "Attachment retrieval did not complete. Available results may be partial."
-        )
+        limits.append(gmail_failure_reason(exc))
     result = response(
         f"Analyzed {len(records)} PDF attachments from the selected emails."
         if records

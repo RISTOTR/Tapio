@@ -3,8 +3,8 @@ window.TapioAsk={
  rows(data){
   const details=data.optional_details||{}, records=[...(details.transactions||[]),...(data.supporting_records||[])];
   const seen=new Set();return records.map(r=>({
-   date:r.booking_date||r.invoice_date||r.date||r.date_from||'',
-   description:r.counterparty||r.vendor||r.subject||r.source||'Record',
+   date:r.booking_date||r.invoice_date||r.document_date||r.date||r.date_from||'',
+   description:r.counterparty||r.vendor||r.subject||r.filename||r.source||'Record',
    amount:r.amount??r.total_eur??(r.metric?.endsWith('_kwh')?r.total:''),unit:r.metric?.endsWith('_kwh')?'kWh':'',currency:r.currency||(r.total_eur!=null?'EUR':''),
    subtotal_eur:r.subtotal_eur??'',vat_eur:r.vat_eur??'',category:r.category||'',context:r.business_context||'',
    status:r.suggestion||r.authority||r.label_authority||(r.source==='Gmail read-only'?'Email evidence':'Source evidence'),
@@ -40,6 +40,10 @@ window.TapioAsk={
   const body=Tapio.node('tbody');for(const row of rows.slice(0,50)){
    const tr=Tapio.node('tr');tr.append(Tapio.node('td',row.date||'Not recorded'));
    const desc=Tapio.node('td');desc.append(Tapio.node('strong',row.description));
+   if(row.raw.sender)desc.append(Tapio.node('p',row.raw.sender));
+   if(/^https:\/\/mail\.google\.com\/mail\/u\/0\/#all\/[A-Za-z0-9_-]{1,256}$/.test(row.raw.message_link||'')){
+    const link=Tapio.node('a','Open source email');link.href=row.raw.message_link;link.target='_blank';link.rel='noopener noreferrer';link.setAttribute('aria-label','Open source email: '+row.description);desc.append(link);
+   }
    const detail=Tapio.node('details');detail.append(Tapio.node('summary','Evidence'));const content=Tapio.node('div');Tapio.show(content,row.raw);detail.append(content);desc.append(detail);tr.append(desc);
    const amount=Tapio.node('td',row.amount===''?'Not recorded':Tapio.amount(row.amount)+' '+(row.currency||row.unit));amount.className='num';tr.append(amount);
    const status=Tapio.node('td');status.append(Tapio.node('p',row.status));if(row.context||row.category)status.append(Tapio.node('p',[row.context,row.category].filter(Boolean).map(Tapio.label).join(' · ')));if(row.reason)status.append(Tapio.node('p',row.reason));if(row.check)status.append(Tapio.node('p',row.check));tr.append(status);body.append(tr);

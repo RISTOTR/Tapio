@@ -91,6 +91,7 @@ def pair(identity, amount, context="FORESTRY", category="TRAVEL", day="2026-06-0
         normalized_counterparty="Example transport",
         raw_counterparty="Example transport",
         source_file=identity + ".csv",
+        raw_source={"source_system": "SAMPO"} if identity == "sampo" else {},
         message="Synthetic travel payment",
         reference=None,
         source_namespace="sampo_csv:synthetic" if identity == "sampo" else "bank:synthetic",

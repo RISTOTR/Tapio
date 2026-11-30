@@ -8,7 +8,7 @@ from datetime import date, datetime
 from typing import Literal
 from zoneinfo import ZoneInfo
 
-from pydantic import ConfigDict, Field, model_validator
+from pydantic import ConfigDict, Field, field_validator, model_validator
 
 from apps.api.app.domain.enums import TransactionCategory
 from tapio.agent.providers.final_contract import unique_json_object
@@ -107,6 +107,15 @@ class QueryPlan(Schema):
     constraints: list[Constraint] = Field(default_factory=list, max_length=30)
     clarification: str | None = None
 
+    @field_validator("clarification", mode="before")
+    @classmethod
+    def nullable_clarification(cls, value):
+        return (
+            None
+            if isinstance(value, str) and value.strip().lower() in {"null", "none", ""}
+            else value
+        )
+
 
 MONTHS = {
     n.lower(): i for i in range(1, 13) for n in (calendar.month_name[i], calendar.month_abbr[i])
@@ -123,6 +132,7 @@ def period(year, first=1, last=12):
 def explicit_periods(question, today):
     """Calendar grammar, independent of intents, providers or merchant names."""
     q = question.casefold().replace("–", "-")
+    q = re.sub(r"\b(" + MONTH + r")\s+(?:bills?|invoices?)\s+(20\d{2})\b", r"\1 \2", q)
     q = re.sub(r"\b(this|last) year\b", lambda m: str(today.year - (m[1] == "last")), q)
     q = re.sub(
         r"\b(this|last) (" + MONTH + r")\b",
@@ -264,6 +274,15 @@ def validate_plan(question, plan, today=None):
     travel = re.search(r"\b(travel|journeys?|trips?|flights?|trains?|buses|bus)\b", q)
     if travel:
         plan.categories = [TransactionCategory.TRAVEL]
+    negative_classification = re.search(r"\bnot (?:currently )?classified as (\w+)\b", q)
+    if negative_classification:
+        label = negative_classification[1].upper()
+        if label not in {c.value for c in TransactionCategory}:
+            raise ValueError("Name the recorded category to exclude.")
+        plan.categories = [c for c in plan.categories if c.value != label]
+        plan.exclusions.append(ClassificationExclusion(category=label))
+        if travel:
+            plan.concepts = list(dict.fromkeys([*plan.concepts, "travel"]))
     modes = [
         mode for mode in ("flight", "train", "bus") if re.search(r"\b" + mode + r"(?:s|es)?\b", q)
     ]
@@ -301,7 +320,11 @@ def validate_plan(question, plan, today=None):
         plan.evidence_requirements = [r for r in plan.evidence_requirements if r != "ATTACHMENT"]
     if plan.intent == "DOCUMENT_LOOKUP" and re.search(r"\belectricity contract\b", q):
         plan.categories = []
-        plan.constraints = [c for c in plan.constraints if c.field != "categories"]
+        plan.constraints = [
+            c
+            for c in plan.constraints
+            if c.field != "categories" and not (c.field == "concepts" and not plan.concepts)
+        ]
     plan.constraints = [
         c
         for c in plan.constraints
@@ -318,7 +341,9 @@ def validate_plan(question, plan, today=None):
             span = span[1:-1]
         if not span.strip() or span.casefold() not in q:
             raise ValueError("The interpreted constraint was not present in your question.")
-        if not getattr(plan, constraint.field):
+        if not getattr(plan, constraint.field) and not (
+            constraint.field == "categories" and negative_classification
+        ):
             raise ValueError(f"Please clarify the requested {constraint.field}: {constraint.text}.")
     destinations = re.findall(
         r"\b(?:to|in)\s+(Finland|Suomi|Spain|Sweden|Norway|Estonia)\b", question, re.I
@@ -394,12 +419,38 @@ def validate_plan(question, plan, today=None):
             plan.categories.append(TransactionCategory.GRID_DISTRIBUTION)
         if re.search(r"\belectricity\b", re.sub(r"\belectricity grid\b", "", positive)):
             plan.categories.append(TransactionCategory.ELECTRICITY)
+    if negative_classification:
+        plan.categories = [
+            c for c in plan.categories if c.value != negative_classification[1].upper()
+        ]
+        if travel:
+            plan.concepts = list(dict.fromkeys([*plan.concepts, "travel"]))
+    if tax_suggestion:
+        plan.expense_only = True
+    # These source relationships are not expressible by positive evidence tags.
+    # Never execute their opposite or report an unfiltered list as a result.
+    if re.search(r"\bnot by (?:gmail|email)\b", q):
+        plan.clarification = (
+            "I can check confirmed local document links, but cannot establish that a payment "
+            "has no Gmail evidence. Should I list payments with confirmed local documents?"
+        )
+    if re.search(r"missing from .*bank.*(?:external|imports)", q):
+        plan.clarification = (
+            "External import provenance does not prove a payment is absent from Finnish bank "
+            "data. I can list external-source candidates, but this comparison is not yet supported."
+        )
     return plan
 
 
 def selected_attachment_request(question):
     return bool(
-        re.search(r"\b(?:pdfs?|attachments?|attached files)\b", question, re.I)
+        re.search(r"\b(?:analy[sz]e|explain|read|check)\b", question, re.I)
+        and re.search(
+            r"\b(?:(?:latest|most recent)\s+emails?|(?:the|this|that|these|those) emails?)\b",
+            question,
+            re.I,
+        )
+        or re.search(r"\b(?:pdfs?|attachments?|attached files)\b", question, re.I)
         and re.search(r"\b(?:these|those|their|them|the emails|the attachments)\b", question, re.I)
     )
 

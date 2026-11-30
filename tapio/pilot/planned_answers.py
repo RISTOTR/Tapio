@@ -12,16 +12,23 @@ from tapio.pilot.attachment_answers import analyze_attachments
 from tapio.pilot.config import readonly_engine, readonly_session
 from tapio.pilot.conversation import (
     contract_followup,
+    document_followup,
     exclusion_followup,
     followup_plan,
     is_followup,
     load_previous,
+    omitted_year,
     period_followup_question,
     same_period,
+    selected_emails,
     selection_exclusions,
+    short_date,
+    source_followup,
 )
+from tapio.pilot.document_analysis import ChatDocumentReader, apply_reading, interpret_documents
 from tapio.pilot.evidence_routing import (
     accepted_answer,
+    gmail_failure_reason,
     gmail_lookup,
     local_evidence,
     needs_gmail_auth,
@@ -161,6 +168,19 @@ def transaction_answer(plan, records, unresolved):
                 )
 
             total = amount(selected)
+            if len(plan.merchants) > 1:
+                for merchant in plan.merchants:
+                    subset = [
+                        r
+                        for r in selected
+                        if retrieval.matching_terms(
+                            {"counterparty": r["counterparty"]}, retrieval.aliases(merchant)
+                        )
+                    ]
+                    lines.append(
+                        f"{label} — {merchant}: {amount(subset):.2f} {currency} "
+                        f"({len(subset)} payments)."
+                    )
             if not plan.periods:
                 lines.append(f"{label}: {len(selected)} transactions, {total:.2f} {currency}.")
             if {"ELECTRICITY", "GRID_DISTRIBUTION"}.issubset(set(plan.categories)):
@@ -185,6 +205,11 @@ def transaction_answer(plan, records, unresolved):
                 )
     noun = "tax review candidates" if plan.action == "TAX_SUGGESTION" else "matching transactions"
     limits = []
+    if len(plan.periods) > 1:
+        limits.append(
+            "Comparison uses bank booking dates and paid amounts, "
+            "not invoice billing periods or unpaid bills."
+        )
     if "TRAVEL" in plan.categories and plan.periods:
         lines.append(
             "Dates refer to payments, not travel dates. Tickets paid earlier are outside "
@@ -300,17 +325,12 @@ async def supporting_mail(pilot, plan, records, unresolved, directory):
                     f"from:{sender} after:{p.date_from:%Y/%m/%d} "
                     f"before:{p.date_to + timedelta(days=1):%Y/%m/%d}"
                 ),
-                max_results=5,
+                max_results=20 if plan.intent == "DOCUMENT_LOOKUP" else 5,
             )
             try:
                 found, limited = await gmail_lookup(search, directory)
             except Exception as exc:
-                reason = (
-                    "Gmail authorization needs reconnecting; renew the existing read-only "
-                    "authorization and retry."
-                    if needs_gmail_auth(exc)
-                    else "The Gmail lookup could not complete; check the connection and retry."
-                )
+                reason = gmail_failure_reason(exc)
                 limits.append(
                     f"Gmail evidence for {name} is unavailable. {reason} "
                     "This is not a no-match result."
@@ -340,12 +360,13 @@ async def supporting_mail(pilot, plan, records, unresolved, directory):
             )
             if limited:
                 limits.append(
-                    f"More messages exist for {name}; only the bounded selected messages were read."
+                    f"More messages exist for {name}; read {len(found)} messages "
+                    f"(limit {search.max_results}). Narrow the date range for the remainder."
                 )
     return evidence, limits, sources
 
 
-async def execute(pilot, plan, question, previous, directory):
+async def execute(pilot, plan, question, previous, directory, *, document_model=None):
     if plan.clarification:
         return failed(plan.clarification, "INTERPRETATION_FAILED")
     if is_followup(question) and re.search(r"customer|account.holder", question, re.I):
@@ -385,9 +406,15 @@ async def execute(pilot, plan, question, previous, directory):
             "INTERPRETATION_FAILED",
         )
     if plan.intent == "ATTACHMENT_ANALYSIS":
+        cached = document_followup(question, previous)
+        saved_documents = (
+            ((previous or {}).get("document_records") or (previous or {}).get("records", []))
+            if cached
+            else []
+        )
         selected = (
-            [r for r in (previous or {}).get("records", []) if r.get("source") == "Gmail read-only"]
-            if selected_attachment_request(question)
+            selected_emails(question, {"records": saved_documents} if cached else previous)
+            if selected_attachment_request(question) or cached
             else []
         )
         if selected_attachment_request(question) and not selected:
@@ -396,22 +423,34 @@ async def execute(pilot, plan, question, previous, directory):
                 "Find the intended merchant's emails first, then ask to check their PDFs.",
                 "INTERPRETATION_FAILED",
             )
-        if not selected:
+        if not selected and not cached:
             selected, limits, sources = await supporting_mail(pilot, plan, [], [], directory)
             if not selected:
                 return failed(
                     " ".join(limits) or "No email attachments matched the requested scope.",
                     "GMAIL_EVIDENCE_NOT_FOUND",
                 )
-        result = await analyze_attachments(pilot, question, selected)
-        # Full text remains in the private attachment cache, not normal answers.
-        for record in result.supporting_records:
-            if "excerpt" in record:
-                record.pop("excerpt")
-                record["missing"] = "Invoice fields could not be validated for this PDF layout."
-                result = result.model_copy(
-                    update={"failure_category": "ATTACHMENT_EVIDENCE_INSUFFICIENT"}
-                )
+        if cached:
+            references = {r.get("reference") for r in selected}
+            documents = [
+                r
+                for r in saved_documents
+                if r.get("source") == "Email PDF attachment"
+                and (not references or r.get("reference") in references)
+            ]
+            named = [
+                r
+                for r in documents
+                if r.get("filename", "") and r["filename"].casefold() in question.casefold()
+            ]
+            if named:
+                documents = named
+                selected = [
+                    r for r in selected if r.get("reference") in {d.get("reference") for d in named}
+                ]
+            result = response("Reading the saved document selection.", records=documents)
+        else:
+            result = await analyze_attachments(pilot, question, selected)
         result = result.model_copy(
             update={
                 "limitations": [
@@ -421,9 +460,36 @@ async def execute(pilot, plan, question, previous, directory):
                 ]
             }
         )
+        # Numeric invoice facts remain available independently of text interpretation.
+        result = add_evidence_comparison(result)
+        reader = getattr(pilot, "document_reader", None)
+        if reader is None and document_model is not None:
+            reader = ChatDocumentReader(document_model)
+        if reader is None and getattr(pilot, "model_factory", None):
+            reader = ChatDocumentReader(pilot.model_factory(directory / "document-protocol"))
+        if reader is not None:
+            analysis = await interpret_documents(
+                question, result.supporting_records, selected, reader
+            )
+            result = apply_reading(result, analysis)
+        elif any(r.get("excerpt") for r in result.supporting_records):
+            result = result.model_copy(
+                update={
+                    "answer": "The document reader is unavailable.",
+                    "direct_answer": "The document reader is unavailable.",
+                    "failure_category": "ATTACHMENT_EVIDENCE_INSUFFICIENT",
+                }
+            )
+        # Page text stays in the private store, not in ordinary response records.
+        result.supporting_records[:] = [
+            {k: v for k, v in r.items() if k != "excerpt"}
+            if r.get("source") == "Email PDF attachment"
+            else r
+            for r in result.supporting_records
+        ]
         # Retain the exact message selection for another attachment follow-up.
         result.supporting_records.extend(selected)
-        return add_evidence_comparison(result)
+        return result
     if plan.metric in {"SOLAR_EXPORT", "SOLAR_PRODUCTION", "CONSUMPTION"}:
         if plan.contexts or plan.categories or plan.merchants or plan.locations or plan.concepts:
             return failed(
@@ -482,9 +548,43 @@ async def execute(pilot, plan, question, previous, directory):
                 )
         return result
     if plan.intent == "DOCUMENT_LOOKUP":
-        if contract_followup(question):
+        if plan.evidence_requirements == ["EMAIL"] and not source_followup(question):
+            mail, limits, sources = await supporting_mail(pilot, plan, [], [], directory)
+            mail = list({r["reference"]: r for r in mail}.values())
+            result = response(
+                f"Found {len(mail)} matching emails." if mail else "No matching emails retrieved.",
+                records=mail,
+                sources=sources,
+                limits=limits,
+            )
+            if not mail:
+                result = result.model_copy(update={"failure_category": "GMAIL_EVIDENCE_NOT_FOUND"})
+            return result
+        if contract_followup(question) or source_followup(question):
             saved = ((previous or {}).get("focus") or {}).get("records", [])
             direct = accepted_answer(question, saved)
+            if source_followup(question):
+                emails = [
+                    r
+                    for r in saved
+                    if r.get("source") in {"Stored email evidence", "Gmail read-only"}
+                ]
+                direct = (
+                    " ".join(
+                        f"{r.get('date', 'Date unavailable')} — {r.get('subject', 'Email')}."
+                        for r in emails
+                    )
+                    or "The saved evidence has no email date or subject."
+                )
+                saved = [dict(r) for r in emails]
+                for r in saved:
+                    if r.get("source") in {
+                        "Stored email evidence",
+                        "Gmail read-only",
+                    } and re.fullmatch(r"[A-Za-z0-9_-]{1,256}", r.get("reference", "")):
+                        r["message_link"] = (
+                            "https://mail.google.com/mail/u/0/#all/" + r["reference"]
+                        )
             return response(
                 direct
                 or "The selected contract evidence does not establish a single answer "
@@ -524,6 +624,17 @@ async def execute(pilot, plan, question, previous, directory):
             return failed("Please request one document period at a time.", "INTERPRETATION_FAILED")
         records, sources = await asyncio.to_thread(local_evidence, canonical)
         direct = accepted_answer(question, records)
+        if direct:
+            # A contract date is supported by accepted contract facts, not every
+            # unrelated knowledge record returned by the broad local lookup.
+            records = [
+                r
+                for r in records
+                if r.get("source") == "Stored email evidence"
+                and r.get("accepted_fields")
+                or r.get("source") == "Persistent knowledge"
+                and r.get("kind") == "CONTRACT_FACT"
+            ]
         limits = []
         if not records or "EMAIL" in plan.evidence_requirements:
             mail, limits, more = await supporting_mail(pilot, plan, [], [], directory)
@@ -773,10 +884,15 @@ async def answer_planned(pilot, question, previous_session=None, *, planner=inte
         # Only previous scope goes to the interpreter; private evidence stays local.
         plan = None if selected_attachment_request(question) else followup_plan(question, previous)
         if plan is None:
+            scope = (
+                (previous.get("focus") or previous)
+                if previous and selected_attachment_request(question)
+                else previous
+            )
             plan = await planner(
                 model,
                 period_followup_question(question, previous) if same_period(question) else question,
-                previous={k: previous[k] for k in ("question", "plan")} if previous else None,
+                previous={k: scope[k] for k in ("question", "plan")} if scope else None,
             )
         plan = QueryPlan.model_validate(plan)
     except Exception:
@@ -788,7 +904,12 @@ async def answer_planned(pilot, question, previous_session=None, *, planner=inte
     else:
         try:
             result = await execute(
-                pilot, plan, question, previous, pilot.history.directory(current.id)
+                pilot,
+                plan,
+                question,
+                previous,
+                pilot.history.directory(current.id),
+                document_model=model,
             )
         except ValueError as exc:
             if "LEGACY_REVIEW_CHANGED" in str(exc):
@@ -849,12 +970,26 @@ async def answer_planned(pilot, question, previous_session=None, *, planner=inte
         {
             "question": question,
             "previous_session": previous_session,
+            "document_records": (
+                result.supporting_records
+                if plan
+                and plan.intent == "ATTACHMENT_ANALYSIS"
+                and any(r.get("text_handle") for r in result.supporting_records)
+                else (previous or {}).get("document_records", [])
+                if is_followup(question) or document_followup(question, previous)
+                else []
+            ),
             "conversation_focus": (
                 previous.get("focus")
                 if previous
                 and is_followup(question)
                 and (
-                    (not same_period(question) and not exclusion_followup(question))
+                    (
+                        not same_period(question)
+                        and not exclusion_followup(question)
+                        and not short_date(question)
+                        and not omitted_year(question)
+                    )
                     or result.failure_category not in (None, "NO_MATCHING_RECORDS")
                 )
                 else {

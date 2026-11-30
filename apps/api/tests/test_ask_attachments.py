@@ -45,7 +45,9 @@ def test_unsupported_pdf_returns_text_not_invented_amount(tmp_path, monkeypatch)
     records, lines = module.analyze_download(download)
     assert "total_eur" not in records[0]
     assert "not validated" in records[0]["authority"]
-    assert "could not be validated" in lines[0]
+    assert "text extracted" in lines[0]
+    assert records[0]["text_handle"]
+    assert "excerpt" not in records[0]
 
 
 def test_changed_download_fails_closed(tmp_path, monkeypatch):

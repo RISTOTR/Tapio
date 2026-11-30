@@ -1,6 +1,7 @@
 """Read-only official Gmail API adapter, independently usable without MCP."""
 
 import hashlib
+import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -47,6 +48,14 @@ class GmailClient:
         try:
             return request.execute(num_retries=1)
         except Exception as exc:
+            try:
+                error = json.loads(getattr(exc, "content", b"{}")).get("error", {})
+                reasons = {item.get("reason") for item in error.get("errors", [])}
+                reasons.update(item.get("reason") for item in error.get("details", []))
+            except (ValueError, TypeError, AttributeError):
+                reasons = set()
+            if reasons & {"accessNotConfigured", "SERVICE_DISABLED"}:
+                raise ToolFailure(ErrorCode.GMAIL_API_DISABLED) from exc
             raise ToolFailure(ErrorCode.GMAIL_API_FAILURE) from exc
 
     def get_metadata(self, message_id):

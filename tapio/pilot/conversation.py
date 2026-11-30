@@ -2,8 +2,17 @@
 
 import json
 import re
+from datetime import datetime
+from email.utils import parsedate_to_datetime
 
-from tapio.pilot.query_plan import MONTH, QueryPlan, validate_plan
+from tapio.pilot.query_plan import (
+    MONTH,
+    MONTHS,
+    Period,
+    QueryPlan,
+    selected_attachment_request,
+    validate_plan,
+)
 
 
 def exclusion_followup(question):
@@ -12,6 +21,115 @@ def exclusion_followup(question):
 
 def contract_followup(question):
     return bool(re.search(r"\b(?:it|that contract|this contract)\b", question, re.I))
+
+
+def source_followup(question):
+    return bool(
+        re.search(
+            r"\b(?:date of the email|(?:open|show|find)(?: me)? (?:that|this|the) "
+            r"(?:email|contract)|find the contract)\b",
+            question,
+            re.I,
+        )
+    )
+
+
+def mail_followup(question):
+    return bool(re.search(r"\b(?:check|search)(?: in)? (?:the )?gmail\b", question, re.I))
+
+
+def short_date(question):
+    return re.search(r"(?<![\d-])(\d{2})-(\d{2})(?![\d-])", question)
+
+
+def document_followup(question, previous):
+    """Re-read a saved document selection; unrelated questions still use the planner."""
+    records = (previous or {}).get("document_records") or (previous or {}).get("records", [])
+    return any(r.get("text_handle") for r in records) and bool(
+        re.search(
+            r"\b(?:these|those|their|this document|that document|the documents|the terms|"
+            r"the price list|section \d+|clause \d+)\b",
+            question,
+            re.I,
+        )
+    )
+
+
+def selected_emails(question, previous):
+    """Quoted subjects narrow the saved selection; they never trigger a new search."""
+    saved = (previous or {}).get("records", [])
+    records = [r for r in saved if r.get("source") in {"Gmail read-only", "Stored email evidence"}]
+    if not records:
+        records = [
+            r
+            for r in ((previous or {}).get("focus") or {}).get("records", [])
+            if r.get("source") in {"Gmail read-only", "Stored email evidence"}
+        ]
+    text = " ".join(question.casefold().split())
+    named = [
+        r for r in records if r.get("subject") and " ".join(r["subject"].casefold().split()) in text
+    ]
+    if named:
+        return named
+    quoted = re.findall(r'["“]([^"”]+)["”]', question)
+    if quoted:
+        matched = [
+            r
+            for r in records
+            if any(
+                " ".join(title.casefold().split())
+                in " ".join(r.get("subject", "").casefold().split())
+                for title in quoted
+            )
+        ]
+        if matched or selected_attachment_request(question):
+            return matched
+    if re.search(r"\b(?:latest|most recent)\s+emails?\b", question, re.I):
+
+        def stamp(record):
+            value = record.get("date", "")
+            try:
+                return parsedate_to_datetime(value).date()
+            except (ValueError, TypeError, AttributeError):
+                try:
+                    return datetime.fromisoformat(value).date()
+                except (ValueError, TypeError):
+                    return None
+
+        dated = [(stamp(r), r) for r in records]
+        if any(d is None for d, _ in dated):
+            return []
+        month = re.search(r"\b(" + MONTH + r")\b", question, re.I)
+        years = {int(y) for y in re.findall(r"\b20\d{2}\b", question)}
+        days = {int(d) for d in re.findall(r"\b(\d{1,2})(?:st|nd|rd|th)\b", question, re.I)}
+        if month:
+            if not years:
+                years = {d.year for d, _ in dated}
+            if len(years) != 1:
+                return []
+            dated = [
+                (d, r)
+                for d, r in dated
+                if d.year in years
+                and d.month == MONTHS[month[0].lower()]
+                and (not days or d.day in days)
+            ]
+            if days and {d.day for d, _ in dated} != days:
+                return []
+        elif years:
+            dated = [(d, r) for d, r in dated if d.year in years]
+        count = re.search(r"\b(\d+|one|two|three)\s+(?:latest|most recent)", question, re.I)
+        raw_count = count[1].lower() if count else "1"
+        number = {"one": 1, "two": 2, "three": 3}.get(raw_count)
+        number = number if number is not None else int(raw_count)
+        if not 1 <= number <= 3 or len(dated) < number:
+            return []
+        return [r for _, r in sorted(dated, key=lambda item: item[0], reverse=True)[:number]]
+    if re.search(
+        r"\b\d{1,2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4}\b", question, re.I
+    ):
+        return []
+    return records
 
 
 def selection_exclusions(question, focus):
@@ -27,6 +145,7 @@ def selection_exclusions(question, focus):
 
     for clause in re.split(r",|\band\b|\bor\b", text, flags=re.I):
         clause = clause.strip()
+        clause = re.sub(r"^(?:anything|everything|all)(?: that is)?\s+", "", clause, flags=re.I)
         matches = [name for name in names if key(name) == key(clause)]
         if len(matches) == 1:
             merchants.extend(matches)
@@ -74,9 +193,13 @@ def period_followup_question(question, previous):
 
 def is_followup(question):
     return (
-        same_period(question)
+        selected_attachment_request(question)
+        or same_period(question)
         or exclusion_followup(question)
         or contract_followup(question)
+        or source_followup(question)
+        or mail_followup(question)
+        or bool(short_date(question))
         or omitted_year(question)
         or bool(
             re.search(
@@ -100,6 +223,7 @@ def load_previous(history, session_id):
         question=saved["question"],
         plan=saved.get("query_plan"),
         records=saved.get("response", {}).get("supporting_records", []),
+        document_records=saved.get("document_records", []),
     )
     focus = saved.get("conversation_focus")
     # Compatibility with earlier histories: recover the root selection, not a failed turn.
@@ -130,6 +254,8 @@ def load_previous(history, session_id):
 
 
 def followup_plan(question, previous):
+    if document_followup(question, previous):
+        return QueryPlan(intent="ATTACHMENT_ANALYSIS", action="ANALYZE_ATTACHMENTS")
     if not is_followup(question) or same_period(question):
         return None
     focus = (previous or {}).get("focus")
@@ -142,6 +268,33 @@ def followup_plan(question, previous):
             ),
         )
     plan = QueryPlan.model_validate(focus["plan"]).model_copy(deep=True)
+    if short_date(question):
+        stamp = short_date(question)
+        candidates = [
+            r
+            for r in focus.get("records", [])
+            if r.get("booking_date", "")[5:] in {stamp[0], stamp[2] + "-" + stamp[1]}
+            and r.get("counterparty")
+            and r["counterparty"].casefold() in question.casefold()
+        ]
+        if len(candidates) != 1:
+            return QueryPlan(
+                intent="UNSUPPORTED",
+                clarification=(
+                    "Specify the full payment date and merchant; "
+                    "the short date does not identify one selected payment."
+                ),
+            )
+        row = candidates[0]
+        plan.periods = [Period(date_from=row["booking_date"], date_to=row["booking_date"])]
+        plan.merchants = [row["counterparty"]]
+        plan.intent = "PAYMENT_PURPOSE"
+        plan.action = "FIND_EVIDENCE"
+        plan.evidence_mode = "INSPECT"
+        plan.evidence_requirements = ["PURPOSE"]
+        plan.constraints = []
+        plan.clarification = None
+        return plan
     if exclusion_followup(question):
         try:
             classifications, _ = selection_exclusions(question, focus)
@@ -151,6 +304,12 @@ def followup_plan(question, previous):
         plan.clarification = None
         return plan
     if contract_followup(question) and plan.intent == "DOCUMENT_LOOKUP":
+        return plan
+    if source_followup(question) and plan.intent == "DOCUMENT_LOOKUP":
+        return plan
+    if mail_followup(question) and plan.intent == "DOCUMENT_LOOKUP":
+        plan.evidence_requirements = list(dict.fromkeys([*plan.evidence_requirements, "EMAIL"]))
+        plan.clarification = None
         return plan
     plan.constraints = []
     plan.clarification = None
@@ -188,6 +347,8 @@ def followup_plan(question, previous):
         plan.action = "FIND_EVIDENCE"
         plan.evidence_mode = "GAPS" if re.search(r"missing|weak", q) else "REQUIRE"
         plan.evidence_requirements = ["RECEIPT", "INVOICE"]
+        if re.search(r"\b(?:gmail|email)\b", q):
+            plan.evidence_requirements.append("EMAIL")
         return plan
     return QueryPlan(
         intent="UNSUPPORTED",
