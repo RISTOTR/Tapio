@@ -28,6 +28,19 @@ def aliases(name):
 
 
 def concept_terms(concept):
+    if concept == "vehicle":
+        return [
+            "katsastus",
+            "ajoneuvovero",
+            "autovakuutus",
+            "liikennevakuutus",
+            "kasko",
+            "autohuolto",
+            "autokorjaamo",
+            "car repair",
+            "car insurance",
+            "vehicle tax",
+        ]
     # Semantic transport vocabulary is shared across questions, not a phrase router.
     transport = {
         "flight": ["flight", "airline", "finnair", "ryanair", "norwegian", "lento"],
@@ -81,6 +94,14 @@ def included(row, plan):
 def transactions(db, plan):
     records, unresolved = [], []
     pairs = current_classified_transactions(db, plan.periods)
+    # Use reviewed rows only as a merchant lead, never as authority for another row.
+    category_merchants = {
+        normalize_text(tx.ultimate_recipient or tx.normalized_counterparty or tx.raw_counterparty)
+        for tx, review in pairs
+        if review is not None
+        and review.review_status == "REVIEWED"
+        and review.confirmed_category in plan.categories
+    }
     concept_words = [w for c in plan.concepts for w in concept_terms(c)]
     for tx, review in pairs:
         confirmed = review is not None and review.review_status == "REVIEWED"
@@ -106,6 +127,32 @@ def transactions(db, plan):
             "payment_reference": tx.reference,
         }
         if not included(row, plan):
+            without_category = plan.model_copy(update={"categories": []})
+            if (
+                not confirmed
+                and plan.categories
+                and not plan.concepts
+                and not plan.locations
+                and included(row, without_category)
+                and normalize_text(row["counterparty"]) in category_merchants
+                and (plan.metric != "OUTFLOW" or tx.amount < 0)
+                and (plan.metric != "INFLOW" or tx.amount > 0)
+                and (
+                    not plan.merchants
+                    or any(
+                        matching_terms(source_text_fields(tx), aliases(m)) for m in plan.merchants
+                    )
+                )
+            ):
+                unresolved.append(
+                    {
+                        **row,
+                        "classification_gap": True,
+                        "missing": "Unreviewed payment to a merchant with a confirmed matching "
+                        "category elsewhere in the requested periods; "
+                        "excluded from category totals.",
+                    }
+                )
             continue
         if plan.metric == "OUTFLOW" and tx.amount >= 0:
             continue
@@ -141,7 +188,19 @@ def transactions(db, plan):
         row["supporting_evidence"] = evidence
         evidence_fields = {**fields, "documents": str(evidence)}
         if concept_words and not matching_terms(evidence_fields, concept_words):
-            unresolved.append({**row, "missing": "Requested travel mode/concept is not evidenced."})
+            if "vehicle" not in plan.concepts or row["category"] in {
+                "INSURANCE",
+                "TAX",
+                "MAINTENANCE",
+            }:
+                unresolved.append(
+                    {
+                        **row,
+                        "missing": "Vehicle purpose is not evidenced; excluded from vehicle totals."
+                        if "vehicle" in plan.concepts
+                        else "Requested travel mode/concept is not evidenced.",
+                    }
+                )
             continue
         if plan.locations and not all(
             matching_terms(evidence_fields, [loc]) for loc in plan.locations
@@ -189,6 +248,7 @@ def monthly_periods(period):
 
 
 def energy(plan, session_factory):
+    from data_pipeline.energy_cost.types import CostError
     from tapio.tools.errors import ErrorCode, ToolFailure
 
     queries = Queries(session_factory=session_factory)
@@ -202,6 +262,11 @@ def energy(plan, session_factory):
                 if exc.code not in {ErrorCode.INCOMPLETE_COVERAGE, ErrorCode.NOT_FOUND}:
                     raise
                 missing.append(f"{start} to {end}")
+                continue
+            except CostError as exc:
+                if str(exc) != "MISSING_OR_EXTRA_ENERGY_INTERVAL":
+                    raise
+                missing.append(f"{start} to {end} (incomplete hourly readings)")
                 continue
             if value.date_from != start or value.date_to != end:
                 raise ValueError("Returned energy period differs from requested period")

@@ -45,7 +45,7 @@ def short_date(question):
 def document_followup(question, previous):
     """Re-read a saved document selection; unrelated questions still use the planner."""
     records = (previous or {}).get("document_records") or (previous or {}).get("records", [])
-    return any(r.get("text_handle") for r in records) and bool(
+    reference = bool(
         re.search(
             r"\b(?:these|those|their|this document|that document|the documents|the terms|"
             r"the price list|section \d+|clause \d+)\b",
@@ -53,6 +53,16 @@ def document_followup(question, previous):
             re.I,
         )
     )
+    impact = bool(
+        re.search(r"\b(?:it|this|that)\b", question, re.I)
+        and re.search(
+            r"\b(?:affect|effect|impact|mean|explain|analy[sz]e|cost|bills?|"
+            r"save|savings|prices?|discount)\b",
+            question,
+            re.I,
+        )
+    )
+    return any(r.get("text_handle") for r in records) and (reference or impact)
 
 
 def selected_emails(question, previous):
@@ -125,10 +135,26 @@ def selected_emails(question, previous):
         if not 1 <= number <= 3 or len(dated) < number:
             return []
         return [r for _, r in sorted(dated, key=lambda item: item[0], reverse=True)[:number]]
-    if re.search(
-        r"\b\d{1,2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4}\b", question, re.I
-    ):
-        return []
+    exact_date = re.search(r"\b(\d{1,2})\s+(" + MONTH + r")\s+(20\d{2})\b", question, re.I)
+    if exact_date:
+        try:
+            wanted = datetime(
+                int(exact_date[3]), MONTHS[exact_date[2].lower()], int(exact_date[1])
+            ).date()
+        except ValueError:
+            return []
+        selected = []
+        for record in records:
+            try:
+                stamp = parsedate_to_datetime(record.get("date", "")).date()
+            except (ValueError, TypeError, AttributeError):
+                try:
+                    stamp = datetime.fromisoformat(record.get("date", "")).date()
+                except (ValueError, TypeError):
+                    continue
+            if stamp == wanted:
+                selected.append(record)
+        return selected
     return records
 
 
@@ -233,7 +259,11 @@ def load_previous(history, session_id):
         if focus is not None:
             break
         if not is_followup(cursor["question"]):
-            if not cursor.get("response", {}).get("failure_category"):
+            if cursor.get("response", {}).get("failure_category") in (
+                None,
+                "PARTIAL_PERIOD_COVERAGE",
+                "DOCUMENT_ANALYSIS_PARTIAL",
+            ):
                 focus = dict(
                     question=cursor["question"],
                     plan=cursor.get("query_plan"),

@@ -20,6 +20,7 @@ from tapio.pilot.evidence_routing import (
     needs_gmail_auth,
 )
 from tapio.pilot.invoice_comparison import document_identity, final_bill_facts
+from tapio.pilot.invoice_rounding import elenia_rounding
 from tapio.tools.gmail import gmail_session, register_gmail
 from tapio.tools.registry import Registry
 
@@ -55,7 +56,14 @@ def analyze_download(value):
     )
     try:
         parsed = parser_for(pages).parse(pages)
-    except (DocumentError, ValueError):
+    except (DocumentError, ValueError) as exc:
+        if str(exc) == "elenia_component_mismatch":
+            rounded = elenia_rounding(pages)
+            if rounded:
+                return [{**provenance, **rounded}], [
+                    f"{download.filename}: printed gross total {rounded['total_eur']} EUR "
+                    "reconciles; net/VAT summary rounding differs by at most one cent."
+                ]
         facts = final_bill_facts(pages)
         if facts:
             return [{**provenance, **facts, **document_identity(pages)}], [
@@ -92,6 +100,7 @@ def analyze_download(value):
             subtotal_eur=str(bill.subtotal_eur),
             currency="EUR",
             energy=[e.model_dump(mode="json") for e in bill.energy],
+            line_items=[line.model_dump(mode="json") for line in bill.lines],
         )
         lines.append(
             f"{bill.vendor} · {bill.invoice_date}: invoice {bill.total_eur:.2f} EUR, "

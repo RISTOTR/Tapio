@@ -7,6 +7,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 
 from integrations.gmail.models import Search
+from tapio.pilot import discount_estimate
 from tapio.pilot import planned_retrieval as retrieval
 from tapio.pilot.attachment_answers import analyze_attachments
 from tapio.pilot.config import readonly_engine, readonly_session
@@ -135,6 +136,10 @@ def transaction_answer(plan, records, unresolved):
         rows = [r for r in records if str(p.date_from) <= r["booking_date"] <= str(p.date_to)]
         if not rows:
             missing_periods.append(f"{p.date_from} to {p.date_to}")
+            lines.append(
+                f"{p.date_from} to {p.date_to}: no matching classified payments; "
+                "this does not establish zero spending."
+            )
         for currency in sorted({r["currency"] for r in rows}):
             amounts = [Decimal(r["amount"]) for r in rows if r["currency"] == currency]
             total = sum(amounts, Decimal(0))
@@ -169,17 +174,24 @@ def transaction_answer(plan, records, unresolved):
 
             total = amount(selected)
             if len(plan.merchants) > 1:
-                for merchant in plan.merchants:
-                    subset = [
-                        r
-                        for r in selected
-                        if retrieval.matching_terms(
-                            {"counterparty": r["counterparty"]}, retrieval.aliases(merchant)
-                        )
-                    ]
+                for merchant in sorted({r["counterparty"] for r in selected}):
+                    subset = [r for r in selected if r["counterparty"] == merchant]
                     lines.append(
                         f"{label} — {merchant}: {amount(subset):.2f} {currency} "
                         f"({len(subset)} payments)."
+                    )
+            if "vehicle" in plan.concepts:
+                for category, context in sorted(
+                    {(r["category"], r["business_context"]) for r in selected}
+                ):
+                    subset = [
+                        r
+                        for r in selected
+                        if (r["category"], r["business_context"]) == (category, context)
+                    ]
+                    lines.append(
+                        f"{label} — {category} / {context}: "
+                        f"{amount(subset):.2f} {currency} ({len(subset)} payments)."
                     )
             if not plan.periods:
                 lines.append(f"{label}: {len(selected)} transactions, {total:.2f} {currency}.")
@@ -203,8 +215,31 @@ def transaction_answer(plan, records, unresolved):
                 lines.append(
                     f"{label} — {merchant}: {subtotal:.2f} of {total:.2f} {currency}, {share}."
                 )
+    comparison_summary = " ".join(lines) if plan.action == "COMPARE" else None
+    classification_gaps = [r for r in unresolved if r.get("classification_gap")]
+    for row in classification_gaps:
+        lines.append(
+            f"Unreviewed: {row['booking_date']} — {row['counterparty']}: "
+            f"{Decimal(row['amount']):.2f} {row['currency']}. Excluded from category totals."
+        )
+    if classification_gaps and comparison_summary:
+        comparison_summary += (
+            " Imported but unreviewed payments: "
+            + " ".join(
+                f"{r['booking_date']} {r['counterparty']} "
+                f"{Decimal(r['amount']):.2f} {r['currency']}."
+                for r in classification_gaps
+            )
+            + " These are excluded from confirmed category totals; review their classification."
+        )
     noun = "tax review candidates" if plan.action == "TAX_SUGGESTION" else "matching transactions"
     limits = []
+    if "vehicle" in plan.concepts:
+        limits.append(
+            "Vehicle totals use explicit vehicle terms in bank or linked invoice evidence. "
+            "Generic insurance, tax and maintenance payments are not assumed to be car costs; "
+            "displayed categories and contexts retain their existing classification."
+        )
     if len(plan.periods) > 1:
         limits.append(
             "Comparison uses bank booking dates and paid amounts, "
@@ -241,8 +276,13 @@ def transaction_answer(plan, records, unresolved):
     if len(plan.periods) > 1 and missing_periods:
         limits.append("No matching transactions for: " + "; ".join(missing_periods))
     result = response(
-        f"{len(records)} {noun}." if records else "No transactions satisfy all requested filters.",
-        records=records,
+        comparison_summary
+        or (
+            f"{len(records)} {noun}."
+            if records
+            else "No transactions satisfy all requested filters."
+        ),
+        records=records + classification_gaps,
         breakdown=lines,
         limits=limits,
         sources=[
@@ -303,7 +343,7 @@ async def supporting_mail(pilot, plan, records, unresolved, directory):
                 if r.get("booking_date") and r.get("counterparty") == name
             }
         )
-        if dates:
+        if dates and plan.action != "COMPARE":
             windows = []
             for day in dates:
                 start, end = day - timedelta(days=7), day + timedelta(days=7)
@@ -313,9 +353,9 @@ async def supporting_mail(pilot, plan, records, unresolved, directory):
                     windows.append((start, end))
             periods = [Period(date_from=start, date_to=end) for start, end in windows]
         for p in periods:
-            if checks >= 3:
+            if checks >= 8:
                 limits.append(
-                    "Checked three sender/period combinations; narrow the scope to "
+                    "Checked eight sender/period combinations; narrow the scope to "
                     "check remaining evidence."
                 )
                 return evidence, limits, sources
@@ -366,9 +406,56 @@ async def supporting_mail(pilot, plan, records, unresolved, directory):
     return evidence, limits, sources
 
 
-async def execute(pilot, plan, question, previous, directory, *, document_model=None):
+async def execute(
+    pilot, plan, question, previous, directory, *, document_model=None, _split_energy=True
+):
     if plan.clarification:
         return failed(plan.clarification, "INTERPRETATION_FAILED")
+    if (
+        _split_energy
+        and plan.action == "COMPARE"
+        and plan.categories
+        and set(plan.categories) <= {"ELECTRICITY", "GRID_DISTRIBUTION"}
+        and not plan.locations
+        and not plan.concepts
+        and re.search(r"\bsolar\b", question, re.I)
+    ):
+        # A payment filter cannot be applied to a meter. Execute independent scopes
+        # and retain both results, even when the planner picked just one metric.
+        finance = plan.model_copy(
+            update={
+                "metric": "NET"
+                if plan.metric in {"SOLAR_EXPORT", "SOLAR_PRODUCTION", "CONSUMPTION"}
+                else plan.metric,
+            }
+        )
+        payments = await execute(
+            pilot,
+            finance,
+            question,
+            previous,
+            directory,
+            document_model=document_model,
+            _split_energy=False,
+        )
+        meter = QueryPlan(
+            intent="ENERGY", action="COMPARE", periods=plan.periods, metric="SOLAR_EXPORT"
+        )
+        readings, missing = await asyncio.to_thread(load_energy, meter)
+        solar = energy_answer(meter, readings, missing)
+        answer = "Payments: " + payments.answer + " Solar export: " + solar.answer
+        payments = payments.model_copy(update={"answer": answer, "direct_answer": answer})
+        payments.supporting_records.extend(solar.supporting_records)
+        payments.sources.extend(solar.sources)
+        payments.limitations.extend(solar.limitations)
+        payments.limitations.append(
+            "Solar outcome is shown as measured grid export in kWh. This does not establish "
+            "total panel production, self-consumption or solar revenue. Payment filters "
+            "apply only to bank records, not the energy meter."
+        )
+        if missing and not payments.failure_category:
+            payments = payments.model_copy(update={"failure_category": "PARTIAL_PERIOD_COVERAGE"})
+        return payments
     if is_followup(question) and re.search(r"customer|account.holder", question, re.I):
         saved = (previous or {}).get("records", [])
         docs = [r for r in saved if r.get("source") == "Email PDF attachment"]
@@ -430,6 +517,62 @@ async def execute(pilot, plan, question, previous, directory, *, document_model=
                     " ".join(limits) or "No email attachments matched the requested scope.",
                     "GMAIL_EVIDENCE_NOT_FOUND",
                 )
+        if discount_estimate.requested(question):
+            terms = await asyncio.to_thread(discount_estimate.notice, selected)
+            if terms:
+                baseline = discount_estimate.baseline_plan(question, terms)
+                bills = await asyncio.to_thread(discount_estimate.local_bills, baseline)
+                known = discount_estimate.calculations(bills, baseline, terms)
+                complete = {(v["year"], v["month"]) for v in known}
+                limits = []
+                if any(
+                    (p.date_from.year, month) not in complete
+                    for p in baseline.periods
+                    for month in range(1, 5)
+                ):
+                    # February–May issues normally cover January–April consumption.
+                    # The calculation verifies each PDF's actual consumption period.
+                    mail_plan = baseline.model_copy(
+                        update={
+                            "periods": [
+                                Period(
+                                    date_from=date(p.date_from.year, 2, 1),
+                                    date_to=date(p.date_from.year, 5, 31),
+                                )
+                                for p in baseline.periods
+                            ],
+                            "action": "LIST",
+                            "evidence_requirements": ["EMAIL"],
+                        }
+                    )
+                    mail, mail_limits, _ = await supporting_mail(
+                        pilot, mail_plan, [], [], directory
+                    )
+                    limits.extend(mail_limits)
+                    numbers = {
+                        str(r.get("invoice_number")) for r in bills if r.get("invoice_number")
+                    }
+                    invoices = [
+                        m
+                        for m in mail
+                        if re.search(r"\b(?:lasku|invoice|bill)\b", m.get("subject", ""), re.I)
+                        and not any(
+                            re.search(r"(?<!\d)" + re.escape(n) + r"(?!\d)", m.get("subject", ""))
+                            for n in numbers
+                        )
+                    ]
+                    if len(invoices) > 12:
+                        limits.append(
+                            "Checked the first twelve invoice emails; "
+                            "remaining bills are not covered."
+                        )
+                    for offset in range(0, min(len(invoices), 12), 3):
+                        parsed = await analyze_attachments(
+                            pilot, question, invoices[offset : offset + 3]
+                        )
+                        bills.extend(parsed.supporting_records)
+                        limits.extend(parsed.limitations)
+                return discount_estimate.estimate(terms, baseline, bills, limits=limits)
         if cached:
             references = {r.get("reference") for r in selected}
             documents = [
@@ -461,7 +604,8 @@ async def execute(pilot, plan, question, previous, directory, *, document_model=
             }
         )
         # Numeric invoice facts remain available independently of text interpretation.
-        result = add_evidence_comparison(result)
+        if any(r.get("invoice_number") or r.get("invoice_type") for r in result.supporting_records):
+            result = add_evidence_comparison(result)
         reader = getattr(pilot, "document_reader", None)
         if reader is None and document_model is not None:
             reader = ChatDocumentReader(document_model)
@@ -693,6 +837,16 @@ async def execute(pilot, plan, question, previous, directory, *, document_model=
             ],
         )
     result = transaction_answer(plan, records, unresolved)
+    gap_periods = [
+        p
+        for p in plan.periods
+        if not any(str(p.date_from) <= r["booking_date"] <= str(p.date_to) for r in records)
+        or any(
+            r.get("classification_gap") and str(p.date_from) <= r["booking_date"] <= str(p.date_to)
+            for r in unresolved
+        )
+    ]
+    automatic_mail = bool(gap_periods) and bool(plan.categories or plan.merchants)
     needs_mail = (
         "EMAIL" in plan.evidence_requirements
         or (
@@ -700,8 +854,9 @@ async def execute(pilot, plan, question, previous, directory, *, document_model=
             and any(not r.get("supporting_evidence") for r in records)
         )
         or (plan.intent == "PAYMENT_PURPOSE" and bool(records))
-        or bool(unresolved)
+        or any(not r.get("classification_gap") for r in unresolved)
         or (plan.evidence_mode == "INSPECT" and bool(records))
+        or automatic_mail
     )
     if plan.evidence_mode == "GAPS" and "EMAIL" not in plan.evidence_requirements:
         needs_mail = False
@@ -725,12 +880,48 @@ async def execute(pilot, plan, question, previous, directory, *, document_model=
     mail = []
     attachment_lines = []
     if needs_mail:
-        mail, limits, sources = await supporting_mail(pilot, plan, records, unresolved, directory)
+        mail_plan, mail_records, mail_unresolved = plan, records, unresolved
+        if automatic_mail and not plan.evidence_requirements:
+            names = plan.merchants or list(
+                dict.fromkeys(
+                    r["counterparty"] for r in records + unresolved if r.get("counterparty")
+                )
+            )
+            if not names and plan.categories:
+                history, _ = await asyncio.to_thread(
+                    load_transactions, plan.model_copy(update={"periods": []})
+                )
+                names = list(dict.fromkeys(r["counterparty"] for r in reversed(history)))
+            mail_plan = plan.model_copy(update={"periods": gap_periods, "merchants": names[:5]})
+            # Search the entire missing month, not only dates around earlier payments.
+            mail_records, mail_unresolved = [], []
+            result.limitations.append(
+                "Email fallback requested for periods with missing or unreviewed payment "
+                "evidence; search results and availability are reported below. "
+                "Email invoices do not establish that a payment was made."
+            )
+        mail, limits, sources = await supporting_mail(
+            pilot, mail_plan, mail_records, mail_unresolved, directory
+        )
         result.supporting_records.extend(mail)
         result.sources.extend(sources)
         result.limitations.extend(limits)
-        if mail and ("ATTACHMENT" in plan.evidence_requirements or plan.evidence_mode == "INSPECT"):
-            attachments = await analyze_attachments(pilot, question, mail)
+        if mail and (
+            automatic_mail
+            or "ATTACHMENT" in plan.evidence_requirements
+            or plan.evidence_mode == "INSPECT"
+        ):
+            attachment_mail = mail
+            if automatic_mail:
+                # Prioritize actual invoices before newsletters/terms consume the
+                # bounded PDF budget. All searched messages remain visible below.
+                invoice_mail = [
+                    m
+                    for m in mail
+                    if re.search(r"\b(?:invoice|bill|lasku|faktura)\b", m.get("subject", ""), re.I)
+                ]
+                attachment_mail = invoice_mail or mail
+            attachments = await analyze_attachments(pilot, question, attachment_mail)
             for item in attachments.supporting_records:
                 if "excerpt" in item:
                     item.pop("excerpt")
@@ -746,6 +937,13 @@ async def execute(pilot, plan, question, previous, directory, *, document_model=
                 for s in attachments.limitations
                 if not s.startswith(("Printed VAT", "Solar export"))
             )
+            if automatic_mail:
+                result.limitations.extend(
+                    f"{r.get('filename', 'PDF')}: text retrieved, but invoice amounts "
+                    "could not be validated automatically; excluded from invoice totals."
+                    for r in attachments.supporting_records
+                    if r.get("source") == "Email PDF attachment" and not r.get("total_eur")
+                )
             attachment_lines = attachments.relevant_breakdown
             result.relevant_breakdown.extend(attachment_lines)
 
@@ -754,8 +952,20 @@ async def execute(pilot, plan, question, previous, directory, *, document_model=
                 f"Gmail added {len(mail)} candidate messages. "
                 "Their association with the payments needs confirmation."
             )
+            if automatic_mail:
+                text = result.answer + f" Email fallback found {len(mail)} candidate messages."
+                invoice_lines = [
+                    f"{r.get('vendor', r.get('filename', 'Invoice'))}: "
+                    f"{r['total_eur']} EUR (invoice date {r.get('date', 'unavailable')})."
+                    for r in result.supporting_records
+                    if r.get("source") == "Email PDF attachment" and r.get("total_eur")
+                ]
+                if invoice_lines:
+                    text += " Invoice evidence: " + " ".join(invoice_lines[:4])
+                result = result.model_copy(update={"answer": text, "direct_answer": text})
         elif not limits:
-            result = result.model_copy(update={"failure_category": "GMAIL_EVIDENCE_NOT_FOUND"})
+            if not result.failure_category:
+                result = result.model_copy(update={"failure_category": "GMAIL_EVIDENCE_NOT_FOUND"})
             result.limitations.append("No Gmail evidence matched the checked sender/period scope.")
     if plan.action == "FIND_EVIDENCE" and plan.intent != "PAYMENT_PURPOSE" and records:
         matched, unknown = [], []
@@ -869,7 +1079,14 @@ async def execute(pilot, plan, question, previous, directory, *, document_model=
                 "direct_answer": "Matching payments and purpose evidence are shown below.",
             }
         )
-    return add_evidence_comparison(result)
+    enriched = add_evidence_comparison(result)
+    if plan.action == "COMPARE":
+        # Document identity differences are supporting details, not a replacement
+        # for the user's period/payment comparison.
+        enriched = enriched.model_copy(
+            update={"answer": result.answer, "direct_answer": result.direct_answer}
+        )
+    return enriched
 
 
 async def answer_planned(pilot, question, previous_session=None, *, planner=interpret):
@@ -895,12 +1112,33 @@ async def answer_planned(pilot, question, previous_session=None, *, planner=inte
                 previous={k: scope[k] for k in ("question", "plan")} if scope else None,
             )
         plan = QueryPlan.model_validate(plan)
-    except Exception:
-        result = failed(
-            "I could not interpret the requested scope. Please specify the subject, "
-            "context and period.",
-            "INTERPRETATION_FAILED",
-        )
+    except Exception as exc:
+        code = str(exc)
+        if code.startswith("LIVE_PROVIDER_") or code in {
+            "LIVE_KEY_NOT_CONFIGURED",
+            "LIVE_KEY_FILE_MUST_BE_PRIVATE",
+            "INVALID_PRIVATE_KEY_FORMAT",
+        }:
+            message = (
+                "Ask's AI provider has exhausted its credit or usage allowance. "
+                "Replenish the configured provider allowance, then retry. "
+                "Your question was not interpreted; rephrasing it will not help."
+                if code == "LIVE_PROVIDER_QUOTA_EXHAUSTED"
+                else "Ask's AI provider rejected the request because of a usage or rate limit "
+                "(HTTP 429). Check the configured provider's allowance and limits. "
+                "Rephrasing the question will not fix this."
+                if code == "LIVE_PROVIDER_HTTP_429"
+                else "Ask could not reach or authenticate with its configured AI provider. "
+                "Check the provider connection and configuration, then retry. "
+                "Your question was not interpreted."
+            )
+            result = failed(message, "MODEL_PROVIDER_UNAVAILABLE")
+        else:
+            result = failed(
+                "I could not interpret the requested scope. Please specify the subject, "
+                "context and period.",
+                "INTERPRETATION_FAILED",
+            )
     else:
         try:
             result = await execute(
@@ -990,14 +1228,27 @@ async def answer_planned(pilot, question, previous_session=None, *, planner=inte
                         and not short_date(question)
                         and not omitted_year(question)
                     )
-                    or result.failure_category not in (None, "NO_MATCHING_RECORDS")
+                    or result.failure_category
+                    not in (
+                        None,
+                        "NO_MATCHING_RECORDS",
+                        "PARTIAL_PERIOD_COVERAGE",
+                        "DOCUMENT_ANALYSIS_PARTIAL",
+                    )
                 )
                 else {
                     "question": question,
                     "plan": plan.model_dump(mode="json"),
                     "records": result.supporting_records,
                 }
-                if plan and result.failure_category in (None, "NO_MATCHING_RECORDS")
+                if plan
+                and result.failure_category
+                in (
+                    None,
+                    "NO_MATCHING_RECORDS",
+                    "PARTIAL_PERIOD_COVERAGE",
+                    "DOCUMENT_ANALYSIS_PARTIAL",
+                )
                 else None
             ),
             "query_plan": plan.model_dump(mode="json") if plan else None,

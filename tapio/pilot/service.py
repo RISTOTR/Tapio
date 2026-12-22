@@ -79,7 +79,9 @@ class AcceptedModel(OpenAIExclusiveModel):
         ):
             raise ValueError("PILOT_MODEL_SETTINGS_CHANGED")
         self.request_count = getattr(self, "request_count", 0) + 1
-        result = super()._post(payload)
+        from tapio.pilot.provider_transport import post
+
+        result = post(self._key, payload)
         if result.get("model") != MODEL:
             raise ValueError("PILOT_MODEL_UNAVAILABLE")
         return result

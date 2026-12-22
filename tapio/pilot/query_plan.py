@@ -72,6 +72,7 @@ class QueryPlan(Schema):
             "tax",
             "dentist",
             "car repair",
+            "vehicle",
             "fuel",
             "insurance",
             "hardware/building supplies",
@@ -120,6 +121,25 @@ class QueryPlan(Schema):
 MONTHS = {
     n.lower(): i for i in range(1, 13) for n in (calendar.month_name[i], calendar.month_abbr[i])
 }
+for _month, _name in enumerate(
+    (
+        "tammikuu",
+        "helmikuu",
+        "maaliskuu",
+        "huhtikuu",
+        "toukokuu",
+        "kesäkuu",
+        "heinäkuu",
+        "elokuu",
+        "syyskuu",
+        "lokakuu",
+        "marraskuu",
+        "joulukuu",
+    ),
+    1,
+):
+    MONTHS[_name] = _month
+    MONTHS[_name + "ssa"] = _month
 MONTH = "(?:" + "|".join(sorted(MONTHS, key=len, reverse=True)) + ")"
 
 
@@ -198,6 +218,15 @@ def validate_plan(question, plan, today=None):
     exclusion = re.search(r"\b(?:don['’]t include|do not include|exclude|excluding|except)\b", q)
     positive = q[: exclusion.start()] if exclusion else q
     plan.exclusions = []
+    negative_categories = {
+        category
+        for category in TransactionCategory
+        if re.search(
+            r"\b(?:not|without|ei)\s+" + category.value.lower().replace("_", " ") + r"\b", q
+        )
+    }
+    plan.exclusions.extend(ClassificationExclusion(category=c) for c in negative_categories)
+    plan.categories = [c for c in plan.categories if c not in negative_categories]
     if exclusion:
         for clause in re.split(r",|\bor\b|\band\b", q[exclusion.end() :]):
             if not clause.strip():
@@ -220,6 +249,8 @@ def validate_plan(question, plan, today=None):
                 )
                 for c in (categories or [None])
             )
+    excluded_categories = {e.category for e in plan.exclusions if e.context is None}
+    plan.categories = [c for c in plan.categories if c not in excluded_categories]
     plan.evidence_mode = "REQUIRE"
     if re.search(r"\b(?:weak|missing|insufficient)\b.*\bevidence\b", q):
         plan.evidence_mode = "GAPS"
@@ -300,13 +331,19 @@ def validate_plan(question, plan, today=None):
             plan.evidence_requirements.append(requirement)
     for category in TransactionCategory:
         if (
-            category
+            category not in excluded_categories
+            and category
             not in {TransactionCategory.TAX, TransactionCategory.OTHER, TransactionCategory.UNKNOWN}
             and re.search(r"\b" + category.value.lower().replace("_", " ") + r"\b", q)
             and not travel
         ):
             if category not in plan.categories:
                 plan.categories.append(category)
+    vehicle = bool(re.search(r"\b(?:car|vehicle|auto|auton)\b", positive))
+    if vehicle:
+        # Vehicle is a source-evidence scope, not an accepted category/context.
+        plan.categories = []
+        plan.concepts = ["vehicle"]
     # Finding receipts for expenses must retain transaction filters. Attachment
     # analysis is a distinct request, not an inferred synonym for receipt lookup.
     if (
@@ -342,7 +379,8 @@ def validate_plan(question, plan, today=None):
         if not span.strip() or span.casefold() not in q:
             raise ValueError("The interpreted constraint was not present in your question.")
         if not getattr(plan, constraint.field) and not (
-            constraint.field == "categories" and negative_classification
+            constraint.field == "categories"
+            and (negative_classification or vehicle or negative_categories)
         ):
             raise ValueError(f"Please clarify the requested {constraint.field}: {constraint.text}.")
     destinations = re.findall(
@@ -444,7 +482,9 @@ def validate_plan(question, plan, today=None):
 
 def selected_attachment_request(question):
     return bool(
-        re.search(r"\b(?:analy[sz]e|explain|read|check)\b", question, re.I)
+        re.search(
+            r"\b(?:analy[sz]e|explain|read|check|investigate|calculate|estimate)\b", question, re.I
+        )
         and re.search(
             r"\b(?:(?:latest|most recent)\s+emails?|(?:the|this|that|these|those) emails?)\b",
             question,
