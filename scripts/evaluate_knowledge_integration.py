@@ -117,7 +117,7 @@ def synthetic_env(root):
                 "memory_root": str(memory),
                 "index_path": str(root / "derived" / "index.db"),
                 "tapio_operations": ["search"],
-                "tapio_domains": ["electricity"],
+                "tapio_domains": ["electricity", "personal-finance"],
             }
         )
     )
@@ -268,8 +268,14 @@ def run_synthetic():
                   <= {item["result"]["tool"] for item in package["evidence"]})
             follow_up = asyncio.run(session.ask("What was my electricity tariff?",
                                                 period=period))
-            check("follow-up reuses retrieved evidence without duplication",
+            check("follow-up refreshes evidence without duplication",
                   len(follow_up["evidence"]) == len(package["evidence"]))
+
+            package = asyncio.run(session.ask("tariff", period=period))
+            check("coordinator passes the validity period to knowledge search",
+                  any(row["record_id"] == "fact-syn-tariff-001"
+                      for entry in package["evidence"]
+                      for row in entry["result"]["data"].get("results", [])))
 
             revoked = [
                 _grant(selftest, "grant-tapio-dev-001", ["electricity"],
@@ -289,6 +295,12 @@ def run_synthetic():
             check("revocation blocks subsequent retrieval in-session",
                   not after.get("ok")
                   and after["error"]["code"] == ErrorCode.KNOWLEDGE_ACCESS_DENIED)
+
+            denied = asyncio.run(session.ask("tariff", period=period))
+            check("revocation removes previous evidence while keeping deterministic results",
+                  "KNOWLEDGE_ACCESS_DENIED" in denied["gaps"]
+                  and [entry["result"]["tool"] for entry in denied["evidence"]]
+                  == ["query_energy"])
 
         cloud_registry = Registry(audit_path=root / "audit2.jsonl")
         with knowledge_session(str(config)) as (client, settings):

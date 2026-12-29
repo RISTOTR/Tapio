@@ -8,7 +8,7 @@ is missing evidence, never verified absence.
 from datetime import date
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from .schemas import Schema
 
@@ -30,7 +30,7 @@ class KnowledgeQuery(Schema):
     doc_types: list[str] | None = Field(default=None, max_length=8)
     date_from: date | None = None
     date_to: date | None = None
-    amount: float | None = None
+    amount: float | str | None = None
     currency: str | None = Field(default=None, max_length=8)
     limit: int = Field(default=10, ge=1, le=20)
 
@@ -74,6 +74,16 @@ class KnowledgeReference(Schema):
     verified: bool | None = None
     competing_transactions: bool | None = None
 
+    @model_validator(mode="after")
+    def check_restricted(self):
+        if self.restricted and any(
+            value is not None
+            for key, value in self.model_dump().items()
+            if key not in {"restricted", "unresolved", "stale"}
+        ):
+            raise ValueError("restricted_reference_metadata")
+        return self
+
 
 class KnowledgeResult(Schema):
     record_key: str
@@ -81,16 +91,16 @@ class KnowledgeResult(Schema):
     record_id: str
     subkind: str | None = None
     domains: list[str]
-    status: str | None = None
-    period_start: str | None = None
-    period_end: str | None = None
+    status: str | None
+    period_start: str | None
+    period_end: str | None
     title: str | None = None
     excerpt: str = ""
-    references: list[KnowledgeReference] = Field(default_factory=list)
+    references: list[KnowledgeReference]
     score: float = 0.0
-    untrusted: bool = True
+    untrusted: Literal[True]
     claim: str | None = None
-    value: str | float | int | None = None
+    value: str | float | int | bool | None = None
     unit: str | None = None
     uncertainty: str | None = None
     jurisdiction: str | None = None
@@ -105,11 +115,22 @@ class KnowledgeResult(Schema):
     round: int | None = None
     outcome: str | None = None
 
+    @model_validator(mode="after")
+    def check_fact(self):
+        if self.record_type == "fact" and (
+            self.status
+            not in {"human-verified", "unverified", "superseded", "rejected", "disputed"}
+            or not self.claim
+            or not self.period_start
+        ):
+            raise ValueError("incomplete_knowledge_fact")
+        return self
+
 
 class KnowledgeSearchResult(Schema):
-    status: str
+    status: Literal["ok"]
     code: str | None = None
-    results: list[KnowledgeResult] = Field(default_factory=list, max_length=20)
+    results: list[KnowledgeResult] = Field(max_length=20)
     notes: str | None = None
 
 
@@ -117,11 +138,11 @@ class KnowledgeEvidenceText(Schema):
     title: str
     text: str
     truncated: bool = False
-    untrusted: bool = True
+    untrusted: Literal[True]
 
 
 class KnowledgeFetchResult(Schema):
-    status: str
+    status: Literal["ok", "missing"]
     code: str | None = None
     record: KnowledgeResult | None = None
     evidence_text: list[KnowledgeEvidenceText] | None = None
@@ -129,22 +150,22 @@ class KnowledgeFetchResult(Schema):
 
 
 class KnowledgeEntityResult(Schema):
-    status: str
+    status: Literal["ok"]
     code: str | None = None
-    entities: list[KnowledgeResult] = Field(default_factory=list, max_length=100)
-    merchant_targets: list[KnowledgeResult] = Field(default_factory=list, max_length=100)
+    entities: list[KnowledgeResult] = Field(max_length=100)
+    merchant_targets: list[KnowledgeResult] = Field(max_length=100)
     notes: str | None = None
 
 
 class KnowledgeInvestigationsResult(Schema):
-    status: str
+    status: Literal["ok"]
     code: str | None = None
-    results: list[KnowledgeResult] = Field(default_factory=list, max_length=100)
+    results: list[KnowledgeResult] = Field(max_length=100)
     notes: str | None = None
 
 
 class KnowledgeMissingDocumentsResult(Schema):
-    status: str
+    status: Literal["ok"]
     code: str | None = None
-    results: list[KnowledgeResult] = Field(default_factory=list, max_length=100)
+    results: list[KnowledgeResult] = Field(max_length=100)
     notes: str | None = None

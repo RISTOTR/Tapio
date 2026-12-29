@@ -11,9 +11,7 @@ from enum import StrEnum
 
 # Content classes that must never reach a cloud provider request without
 # explicit, owner-authorized disclosure.
-PRIVATE_CONTENT_CLASSES = frozenset(
-    {"UNTRUSTED_PRIVATE_EMAIL", "UNTRUSTED_PRIVATE_KNOWLEDGE"}
-)
+PRIVATE_CONTENT_CLASSES = frozenset({"UNTRUSTED_PRIVATE_EMAIL", "UNTRUSTED_PRIVATE_KNOWLEDGE"})
 
 
 class ProviderCapability(StrEnum):
@@ -33,4 +31,10 @@ def allows_private_content(provider: ProviderDisclosure, privacy: str) -> bool:
     """Enforceable gate: private classes require a local provider or opt-in."""
     if privacy not in PRIVATE_CONTENT_CLASSES:
         return True
-    return provider.capability is ProviderCapability.LOCAL or provider.disclosure_authorized
+    return isinstance(provider, ProviderDisclosure) and (
+        provider.capability is ProviderCapability.LOCAL
+        or (
+            provider.capability is ProviderCapability.CLOUD
+            and provider.disclosure_authorized is True
+        )
+    )
