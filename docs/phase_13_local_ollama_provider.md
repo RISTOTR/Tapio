@@ -171,3 +171,47 @@ is an explicit, non-fatal message.
 Local Ollama remains a development path. The next milestone would be an
 owner-reviewed decision on whether any local-provider behavior is
 promoted toward the operational pilot, after further evaluation.
+
+## Interactive diagnosis corrections
+
+The first manual interactive test failed: the first question was denied
+and follow-up questions lost their context. Diagnosis found and
+corrected five distinct causes, all within the development session:
+
+- **Retrieval indexing (AI-Core side).** Domain words were not indexed
+  as searchable text, so domain-qualified queries such as "electricity
+  contract" matched nothing; the derived index now prefixes each
+  record's own body with its domains (schema version 3, deterministic
+  rebuild). The AI-Core repository records this correction.
+- **Grant mismatch (configuration, outside Git).** The development
+  grant predated the evidence-gap and investigation tools; their
+  denials aborted whole questions. A scoped, revocable search-only
+  grant now also covers the collection-memory record types those
+  read-only tools require. Individual record fetches remain denied
+  without a read operation; the permission model is unchanged.
+- **Tool contract clarity.** `knowledge_search` and the session policy
+  now state the keyword semantics explicitly: every term must match,
+  queries should be two or three core keywords, and an empty result
+  warrants at most one retry with fewer terms or another language
+  before naming the gap.
+- **Context preservation.** Unfinished turns (timeouts, loop
+  detection, round exhaustion, invalid finishes) now keep the question
+  and an explicit unfinished marker in the conversation, so follow-up
+  questions retain their antecedent even after a failed turn.
+- **Bounded recovery.** A stale evidence citation is rejected once
+  with feedback and a retry, a transient local inference error
+  (malformed tool-call markup surfacing as an HTTP 5xx) is retried
+  once with corrective feedback, and a turn that has made many tool
+  calls is pressured once to finish. None of these raise the round
+  limit or weaken the citation contract. Reasoning mode is enabled in
+  the development launcher only; the model converged far more reliably
+  with it on.
+
+Verified with the authorized five-question electricity conversation in
+one real local session: the current contract and its validity period,
+VAT-inclusive pricing at the reduced rate, the monthly fee and the
+supporting documents were all answered correctly from the verified
+knowledge, with honest gap reporting and follow-up context preserved.
+Regression coverage for context preservation, finish-rejection
+recovery, transient provider retry and finish pressure was added to
+the local development session suite.

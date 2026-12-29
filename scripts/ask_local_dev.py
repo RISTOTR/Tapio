@@ -56,22 +56,30 @@ def main():
     if arguments.question and len(arguments.question) > 8000:
         raise SystemExit("question is too long")
 
-    adapter = OllamaModel()
+    # Reasoning is enabled for the development session: the local model
+    # converges more reliably on correct tool use and stop conditions with
+    # thinking on. This is a development-only setting and does not change
+    # the accepted operational pilot configuration.
+    adapter = OllamaModel(think=True)
     try:
         verified = adapter.verify_route()
     except OllamaError as exc:
         # Explicit and non-fatal: the local route is a development dependency.
-        raise SystemExit(f"local inference route unavailable ({exc}); "
-                         "start Ollama and retry") from None
-    print(f"LOCAL_DEV_V1 development session (not the accepted pilot). "
-          f"model={verified['model']} capabilities={verified['capabilities']}")
+        raise SystemExit(
+            f"local inference route unavailable ({exc}); start Ollama and retry"
+        ) from None
+    print(
+        f"LOCAL_DEV_V1 development session (not the accepted pilot). "
+        f"model={verified['model']} capabilities={verified['capabilities']}"
+    )
 
     registry = internal_registry(
         audit_path=Path(tempfile.gettempdir()) / "tapio_local_dev_audit.jsonl"
     )
     try:
         with LocalAssistantSession.open(
-            registry, adapter,
+            registry,
+            adapter,
             config_path=arguments.config or None,
             repo=arguments.repo or None,
         ) as session:

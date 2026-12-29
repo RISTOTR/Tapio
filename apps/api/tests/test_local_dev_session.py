@@ -38,6 +38,7 @@ def _clean_env(monkeypatch):
     monkeypatch.delenv("TAPIO_AI_CORE_MCP_CONFIG", raising=False)
     monkeypatch.delenv("TAPIO_AI_CORE_REPO", raising=False)
 
+
 KNOWLEDGE = pytest.mark.skipif(
     not _REPO or not (Path(_REPO) / "mcp" / "server.py").is_file(),
     reason="set TAPIO_AI_CORE_REPO to an AI-Core checkout to run these tests",
@@ -138,9 +139,7 @@ def test_tool_selection_and_cited_completion(tmp_path):
         result = asyncio.run(session.ask("what is 2+3?"))
     assert result["status"] == "COMPLETE"
     assert result["answer"] == "sum is 5"
-    assert result["citations"] == [
-        {"evidence_handle": "E0", "tool": "add", "call_index": 0}
-    ]
+    assert result["citations"] == [{"evidence_handle": "E0", "tool": "add", "call_index": 0}]
     assert result["gaps"] == ["KNOWLEDGE_NOT_CONFIGURED"]
     # The follow-up turn saw the executed result as trusted-marked data.
     second = model.requests[1]
@@ -183,10 +182,41 @@ def test_invalid_finish_content_is_rejected(tmp_path):
         {"answer": "x", "evidence_handles": [], "message_key": "not_a_key"},
         {"answer": "x", "evidence_handles": [], "message_key": "results", "extra": 1},
     ):
-        model = ScriptedModel([ModelTurn(call=ToolCall(name=FINISH_NAME, arguments=arguments))])
+        # One rejection is fed back; a second invalid finish is terminal.
+        model = ScriptedModel(
+            [
+                ModelTurn(call=ToolCall(name=FINISH_NAME, arguments=arguments)),
+                ModelTurn(call=ToolCall(name=FINISH_NAME, arguments=arguments)),
+            ]
+        )
         with LocalAssistantSession.open(registry, model) as session:
             result = asyncio.run(session.ask("bad finish?"))
         assert result["status"] == "INVALID_FINAL_CONTENT"
+        assert result["gaps"]
+
+
+def test_invalid_finish_is_rejected_once_then_recoverable(tmp_path):
+    """A stale evidence citation is rejected once with feedback, and a
+    corrected finish still completes with valid citations."""
+    registry = registry_with_tools(tmp_path)
+    model = ScriptedModel(
+        [
+            call("add", a=2, b=2),
+            ModelTurn(
+                call=ToolCall(
+                    name=FINISH_NAME,
+                    arguments={"answer": "4", "evidence_handles": ["E7"], "message_key": "results"},
+                )
+            ),
+            finish("4", ["E0"]),
+        ]
+    )
+    with LocalAssistantSession.open(registry, model) as session:
+        result = asyncio.run(session.ask("what is 2+2?"))
+    assert result["status"] == "COMPLETE"
+    assert [c["evidence_handle"] for c in result["citations"]] == ["E0"]
+    rejection = model.requests[2][-1]
+    assert "UNKNOWN_EVIDENCE_HANDLE" in rejection["content"]
 
 
 def test_repeated_calls_stop_as_loop(tmp_path):
@@ -204,6 +234,21 @@ def test_max_rounds_is_bounded(tmp_path):
         result = asyncio.run(session.ask("endless?"))
     assert result["status"] == "MAX_ROUNDS"
     assert result["model_rounds"] == 3
+
+
+def test_unfinished_turn_preserves_question_for_follow_up(tmp_path):
+    """An unfinished turn must keep its subject in context, so a follow-up
+    question retains its antecedent even when the previous turn failed."""
+    registry = registry_with_tools(tmp_path)
+    model = ScriptedModel([call("add", a=i, b=0) for i in range(3)] + [finish("4", [])])
+    with LocalAssistantSession.open(registry, model, max_rounds=3) as session:
+        first = asyncio.run(session.ask("what is the tariff?"))
+        second = asyncio.run(session.ask("repeat your answer"))
+    assert first["status"] == "MAX_ROUNDS"
+    assert second["status"] == "COMPLETE"
+    follow_up = model.requests[3]
+    assert {"role": "user", "content": "what is the tariff?"} in follow_up
+    assert not any(m.get("role") == "tool" for m in follow_up)
 
 
 def test_missing_call_gets_one_nudge(tmp_path):
@@ -244,6 +289,48 @@ def test_provider_errors_are_explicit(tmp_path):
     with LocalAssistantSession.open(registry, model) as session:
         result = asyncio.run(session.ask("down?"))
     assert result["status"] == "INVALID_PROVIDER_RESPONSE"
+
+
+def test_transient_provider_error_is_retried_once(tmp_path):
+    """A malformed local response (HTTP 5xx) is fed back once and the
+    turn can still complete."""
+    registry = registry_with_tools(tmp_path)
+    model = ScriptedModel(
+        [
+            OllamaError("OLLAMA_PROVIDER_HTTP_500"),
+            call("add", a=1, b=1),
+            finish("2", ["E0"]),
+        ]
+    )
+    with LocalAssistantSession.open(registry, model) as session:
+        result = asyncio.run(session.ask("1+1?"))
+    assert result["status"] == "COMPLETE"
+    assert len(model.requests) == 3
+    assert "OLLAMA_PROVIDER_HTTP_500" in model.requests[1][-1]["content"]
+
+
+def test_persistent_provider_error_stays_terminal(tmp_path):
+    registry = registry_with_tools(tmp_path)
+    model = ScriptedModel([OllamaError("OLLAMA_PROVIDER_HTTP_500")] * 2)
+    with LocalAssistantSession.open(registry, model) as session:
+        result = asyncio.run(session.ask("down?"))
+    assert result["status"] == "INVALID_PROVIDER_RESPONSE"
+    assert result["gaps"] == ["OLLAMA_PROVIDER_HTTP_500"]
+
+
+def test_many_tool_calls_get_one_finish_pressure(tmp_path):
+    """A wandering turn is pressured once to finish once it has made many
+    tool calls; the pressure never rejects a tool result."""
+    from tapio.agent.local_dev import TOOL_CALL_PRESSURE
+
+    registry = registry_with_tools(tmp_path)
+    turns = [call("add", a=i, b=0) for i in range(TOOL_CALL_PRESSURE)] + [finish("done", [])]
+    model = ScriptedModel(turns)
+    with LocalAssistantSession.open(registry, model, max_rounds=6) as session:
+        result = asyncio.run(session.ask("wanders?"))
+    assert result["status"] == "COMPLETE"
+    last_request = model.requests[-1]
+    assert any("Finish now with" in str(m.get("content", "")) for m in last_request)
 
 
 def test_invalid_requests_raise(tmp_path):
@@ -328,9 +415,7 @@ def _grant(selftest, grant_id, scope, record_types, operations, revoked_at=None)
 
 @pytest.fixture()
 def env(tmp_path):
-    selftest = _module(
-        "ai_core_retrieval_selftest", Path(_REPO) / "retrieval" / "selftest.py"
-    )
+    selftest = _module("ai_core_retrieval_selftest", Path(_REPO) / "retrieval" / "selftest.py")
     root = tmp_path / "knowledge"
     store, memory = selftest.build_fixture(root)
     grants = store / "permissions" / "tapio.jsonl"
@@ -359,8 +444,7 @@ def env(tmp_path):
             }
         )
     )
-    return SimpleNamespace(root=root, store=store, memory=memory, config=config,
-                           selftest=selftest)
+    return SimpleNamespace(root=root, store=store, memory=memory, config=config, selftest=selftest)
 
 
 @KNOWLEDGE

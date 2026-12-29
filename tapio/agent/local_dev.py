@@ -43,6 +43,11 @@ from tapio.tools.schemas import Schema
 
 HANDLE_PATTERN = re.compile(r"^E(?:0|[1-9][0-9]*)$")
 
+# After this many tool calls in one turn, the session pressures the model
+# to finish with the evidence it already has. Bounded, generic and
+# question-independent; it never rejects a tool result.
+TOOL_CALL_PRESSURE = 5
+
 LOCAL_DEVELOPMENT_CONFIGURATION = {
     "identifier": "LOCAL_DEV_V1",
     "model": DEFAULT_MODEL,
@@ -91,9 +96,16 @@ LOCAL_POLICY = (
     "calculations come only from Tapio tools; documentary evidence comes "
     "only from AI-Core knowledge tools. Call tools as needed, then finish "
     "with finish_local_answer, citing the evidence handles that support the "
-    "answer. Gather evidence efficiently: prefer a few well-chosen tool "
+    "answer. Evidence handles restart with every question: cite only handles "
+    "produced by tool calls in the current question. Gather evidence "
+    "efficiently: prefer a few well-chosen tool "
     "calls, and finish even with partial evidence by citing what you have "
-    "and naming the gaps. Report contradictions, verification statuses and "
+    "and naming the gaps. Knowledge searches are keyword searches in "
+    "Finnish, Spanish or English where every term must match: write "
+    "queries as two or three core keywords, not sentences; if a search "
+    "returns nothing, retry at most once with fewer terms or the same "
+    "concept in another language, then finish by naming the gap. Report "
+    "contradictions, verification statuses and "
     "validity periods explicitly. Do not resolve disputes or approve "
     "proposed relationships. An empty result or a missing handle is missing "
     "evidence, not verified absence."
@@ -185,6 +197,22 @@ class LocalAssistantSession:
         """Drop conversation history; derived evidence is never persisted."""
         self.conversation = []
 
+    def _remember(self, question, status):
+        """Keep a turn's subject in context when it ended unfinished, so
+        follow-up questions retain their antecedent."""
+        self.conversation.extend(
+            [
+                {"role": "user", "content": question},
+                {
+                    "role": "assistant",
+                    "content": (
+                        "I looked into this but the turn ended before a finished "
+                        f"answer ({status})."
+                    ),
+                },
+            ]
+        )
+
     @property
     def disclosure(self):
         if allows_private_content(self._provider, PRIVACY):
@@ -253,16 +281,47 @@ class LocalAssistantSession:
             specs = [*self.registry.specifications(), FINISH_SPEC]
             seen = {}
             nudged = False
+            finish_nudged = False
+            provider_retried = False
+            tool_calls = 0
+            pressured = False
             for decision in range(self.max_rounds):
                 try:
                     async with asyncio.timeout(self.model_timeout):
                         turn = await self.model.generate_with_tools(messages, specs)
                 except TimeoutError:
+                    self._remember(question, "MODEL_TIMEOUT")
                     return {"status": "MODEL_TIMEOUT", "answer": "", "model_rounds": decision + 1}
-                except (ValueError, TypeError):
+                except (ValueError, TypeError) as exc:
+                    # Provider error codes are self-raised, content-free
+                    # tokens; anything else is reported generically.
+                    code = str(exc)
+                    if not re.fullmatch(r"[A-Z][A-Z0-9_]{2,63}", code):
+                        code = "INVALID_PROVIDER_RESPONSE"
+                    if not provider_retried and (
+                        code == "INVALID_PROVIDER_RESPONSE"
+                        or code.startswith("OLLAMA_PROVIDER_HTTP_5")
+                    ):
+                        # The local inference server can reject a malformed
+                        # tool call mid-generation; one bounded retry with
+                        # corrective feedback keeps the turn recoverable.
+                        provider_retried = True
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    "Your previous response could not be used "
+                                    f"({code}). Respond again with a single "
+                                    "tool call or finish_local_answer."
+                                ),
+                            }
+                        )
+                        continue
+                    self._remember(question, "INVALID_PROVIDER_RESPONSE")
                     return {
                         "status": "INVALID_PROVIDER_RESPONSE",
                         "answer": "",
+                        "gaps": [code],
                         "model_rounds": decision + 1,
                     }
                 if turn.call is None:
@@ -278,13 +337,16 @@ class LocalAssistantSession:
                             }
                         )
                         continue
+                    self._remember(question, "INVALID_FINAL_CONTENT")
                     return {
                         "status": "INVALID_FINAL_CONTENT",
                         "answer": "",
+                        "gaps": ["MODEL_DID_NOT_FINISH"],
                         "model_rounds": decision + 1,
                     }
                 name = turn.call.name
                 if name == FINISH_NAME:
+                    reason = None
                     try:
                         final = LocalFinish.model_validate(turn.call.arguments)
                         if any(
@@ -300,10 +362,47 @@ class LocalAssistantSession:
                             raise ValueError("UNKNOWN_EVIDENCE_HANDLE")
                         if len(set(final.evidence_handles)) != len(final.evidence_handles):
                             raise ValueError("DUPLICATE_EVIDENCE_HANDLE")
-                    except (ValueError, TypeError):
+                    except (ValueError, TypeError) as exc:
+                        # Only self-raised, content-free codes are surfaced;
+                        # validation messages may contain model output.
+                        reason = (
+                            str(exc)
+                            if isinstance(exc, ValueError)
+                            and str(exc)
+                            in {
+                                "INVALID_EVIDENCE_HANDLE",
+                                "UNKNOWN_EVIDENCE_HANDLE",
+                                "DUPLICATE_EVIDENCE_HANDLE",
+                            }
+                            else "INVALID_FINISH_CONTRACT"
+                        )
+                    if reason is not None:
+                        # An invalid finish is recoverable: reject it once
+                        # with the handles valid in this turn, so a stale
+                        # citation does not lose the whole question. The
+                        # citation contract itself is unchanged.
+                        if not finish_nudged:
+                            finish_nudged = True
+                            messages.append(
+                                {
+                                    "role": "assistant",
+                                    "tool_call": {
+                                        "name": name,
+                                        "arguments": turn.call.arguments,
+                                    },
+                                }
+                            )
+                            messages.append(
+                                self._tool_message(
+                                    name, {"ok": False, "error": {"code": reason}}, None
+                                )
+                            )
+                            continue
+                        self._remember(question, "INVALID_FINAL_CONTENT")
                         return {
                             "status": "INVALID_FINAL_CONTENT",
                             "answer": "",
+                            "gaps": [reason],
                             "model_rounds": decision + 1,
                         }
                     citations = self._citations(ledger, final.evidence_handles)
@@ -345,7 +444,8 @@ class LocalAssistantSession:
                     )
                     continue
                 result = await self.registry.call(
-                    name, turn.call.arguments,
+                    name,
+                    turn.call.arguments,
                     session_id=LOCAL_DEVELOPMENT_CONFIGURATION["session_id"],
                 )
                 envelope = ledger.add(name, result, set(), mandatory=False)
@@ -361,6 +461,7 @@ class LocalAssistantSession:
                 signature = name + json.dumps(turn.call.arguments, sort_keys=True, default=str)
                 seen[signature] = seen.get(signature, 0) + 1
                 if seen[signature] > 2:
+                    self._remember(question, "LOOP_DETECTED")
                     return {"status": "LOOP_DETECTED", "answer": "", "model_rounds": decision + 1}
                 messages.append(
                     {
@@ -370,4 +471,19 @@ class LocalAssistantSession:
                 )
                 handle = envelope["evidence_handle"] if envelope else None
                 messages.append(self._tool_message(name, result, handle))
+                tool_calls += 1
+                if tool_calls == TOOL_CALL_PRESSURE and not pressured:
+                    pressured = True
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "You have gathered enough evidence for this "
+                                "question. Finish now with "
+                                "finish_local_answer, citing the handles you "
+                                "have and naming any remaining gaps."
+                            ),
+                        }
+                    )
+            self._remember(question, "MAX_ROUNDS")
             return {"status": "MAX_ROUNDS", "answer": "", "model_rounds": self.max_rounds}
