@@ -91,10 +91,12 @@ LOCAL_POLICY = (
     "calculations come only from Tapio tools; documentary evidence comes "
     "only from AI-Core knowledge tools. Call tools as needed, then finish "
     "with finish_local_answer, citing the evidence handles that support the "
-    "answer. Report contradictions, verification statuses and validity "
-    "periods explicitly. Do not resolve disputes or approve proposed "
-    "relationships. An empty result or a missing handle is missing evidence, "
-    "not verified absence."
+    "answer. Gather evidence efficiently: prefer a few well-chosen tool "
+    "calls, and finish even with partial evidence by citing what you have "
+    "and naming the gaps. Report contradictions, verification statuses and "
+    "validity periods explicitly. Do not resolve disputes or approve "
+    "proposed relationships. An empty result or a missing handle is missing "
+    "evidence, not verified absence."
 )
 
 
@@ -158,14 +160,19 @@ class LocalAssistantSession:
                 client = settings = None
                 failure = exc.code.value
             register_knowledge(registry, client, settings, provider=model.disclosure)
-            session = cls(
-                registry,
-                model,
-                client=client,
-                settings=settings,
-                max_rounds=max_rounds,
-                model_timeout=model_timeout,
-            )
+            try:
+                session = cls(
+                    registry,
+                    model,
+                    client=client,
+                    settings=settings,
+                    max_rounds=max_rounds,
+                    model_timeout=model_timeout,
+                )
+            except Exception:
+                # A failed construction must not leave stale tools behind.
+                register_knowledge(registry, None, None, provider=model.disclosure)
+                raise
             if failure:
                 session._startup_gap = failure
             try:

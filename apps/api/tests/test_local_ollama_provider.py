@@ -271,6 +271,37 @@ def test_bounded_tool_content():
     assert long.endswith("[TRUNCATED]") and len(long) < 12100
 
 
+def test_route_is_verified_before_first_submission(monkeypatch):
+    adapter = OllamaModel()
+    transport = FakeTransport([
+        TAGS, SHOW,
+        chat_response({"content": "ok"}),
+        chat_response({"content": "ok"}),
+    ])
+    monkeypatch.setattr(adapter, "_http", transport)
+    turn = asyncio.run(adapter.generate_with_tools([{"role": "user", "content": "go"}], []))
+    assert turn.call is None
+    assert [call["path"] for call in transport.calls] == [
+        "/api/tags", "/api/show", "/api/chat",
+    ]
+    # The route is verified once per process, not per request.
+    second = asyncio.run(adapter.generate_with_tools([{"role": "user", "content": "go"}], []))
+    assert second.call is None
+    assert [call["path"] for call in transport.calls] == [
+        "/api/tags", "/api/show", "/api/chat", "/api/chat",
+    ]
+
+
+def test_unverified_route_blocks_content_submission(monkeypatch):
+    adapter = OllamaModel()
+    transport = FakeTransport([{"models": []}])
+    monkeypatch.setattr(adapter, "_http", transport)
+    with pytest.raises(OllamaError, match="OLLAMA_MODEL_REJECTED"):
+        asyncio.run(adapter.generate_with_tools([{"role": "user", "content": "go"}], []))
+    # No chat request was ever made: content never reached an unverified route.
+    assert [call["path"] for call in transport.calls] == ["/api/tags"]
+
+
 def test_no_environment_override_exists():
     # The endpoint and model are constructor parameters with fixed defaults;
     # no environment variable is read by this module.

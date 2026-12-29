@@ -123,6 +123,36 @@ accepted pilot.
 - `tool_choice: "required"` is unreliable on the local server; the
   adapter does not depend on it.
 
+## Review corrections (post-commit hardening)
+
+- The running local route is now verified before the first content
+  submission, not only after the response (fail-closed; an injected
+  transport in hermetic tests is unaffected).
+- A failed session construction no longer leaves knowledge tools bound
+  to a closed client in the registry.
+- The policy states bounded-evidence guidance (prefer a few
+  well-chosen tool calls; finish with partial evidence and named gaps)
+  to reduce round exhaustion on multi-part questions, without raising
+  any execution limit.
+
+## Local development launch
+
+Minimal REPL over the versioned development session, separate from
+the accepted operational pilot and never activating it:
+
+```bash
+.venv/bin/python scripts/ask_local_dev.py \
+  --config ~/.ai-core/mcp/tapio.json --repo ~/Developer/AI-Core
+```
+
+Requirements: Ollama serving the approved model on loopback; the
+Tapio database running (the deterministic tools need it); and the
+trusted knowledge configuration outside Git. Without `--config` and
+`--repo` (or the `TAPIO_AI_CORE_MCP_CONFIG` / `TAPIO_AI_CORE_REPO`
+environment variables) the session runs with deterministic tools only
+and reports the knowledge gap explicitly. An unavailable local route
+is an explicit, non-fatal message.
+
 ## Limitations
 
 - The coordinated OpenAI handle protocol (`run_coordinated_agent`) is

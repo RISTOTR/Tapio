@@ -432,6 +432,19 @@ def test_unavailable_service_is_a_named_gap(env, tmp_path, monkeypatch):
 
 
 @KNOWLEDGE
+def test_failed_construction_deregisters_knowledge_tools(env, tmp_path):
+    registry = registry_with_tools(tmp_path)
+    model = ScriptedModel([])
+    with pytest.raises(ValueError, match="INVALID_LOCAL_REQUEST_LIMIT"):
+        with LocalAssistantSession.open(
+            registry, model, config_path=str(env.config), repo=_REPO, max_rounds=0
+        ):
+            pass
+    # A failed construction must not leave stale tools bound to a closed client.
+    assert "knowledge_search" not in registry.tools
+
+
+@KNOWLEDGE
 def test_clean_shutdown_removes_knowledge_tools(env, tmp_path):
     registry = registry_with_tools(tmp_path)
     model = ScriptedModel([])

@@ -84,7 +84,8 @@ class OllamaModel:
             raise OllamaError("OLLAMA_CONTEXT_REJECTED")
         if not isinstance(timeout, (int, float)) or not 1 <= timeout <= 600:
             raise OllamaError("OLLAMA_TIMEOUT_REJECTED")
-        self.transport = transport or self._http
+        self.transport = transport
+        self._route_verified = False
         self.num_ctx = num_ctx
         self.temperature = temperature
         self.num_predict = num_predict
@@ -114,13 +115,17 @@ class OllamaModel:
         except (urllib.error.URLError, OSError):
             raise OllamaError("OLLAMA_PROVIDER_UNAVAILABLE") from None
 
+    def _handler(self):
+        return self.transport or self._http
+
     def verify_route(self):
         """Confirm the running loopback server serves the local model.
 
         Returns sanitized capability information; raises OllamaError when
         the route is unverified. Fails closed; there is no cloud fallback.
+        An injected transport (hermetic tests) bypasses verification.
         """
-        listing = self.transport("GET", "/api/tags", None, VERIFY_TIMEOUT)
+        listing = self._handler()("GET", "/api/tags", None, VERIFY_TIMEOUT)
         models = listing.get("models") if isinstance(listing, dict) else None
         entry = next(
             (
@@ -132,7 +137,7 @@ class OllamaModel:
         )
         if entry is None or entry.get("remote_host") or entry.get("remote_model"):
             raise OllamaError("OLLAMA_MODEL_REJECTED")
-        info = self.transport("POST", "/api/show", {"model": self.model}, VERIFY_TIMEOUT)
+        info = self._handler()("POST", "/api/show", {"model": self.model}, VERIFY_TIMEOUT)
         details = info.get("details") if isinstance(info, dict) else None
         if (
             not isinstance(details, dict)
@@ -271,9 +276,14 @@ class OllamaModel:
             payload["tool_choice"] = tool_choice
         if format is not None:
             payload["format"] = format
+        if self.transport is None and not self._route_verified:
+            # Fail closed: no content is ever submitted before the running
+            # local server is verified to serve the approved model.
+            self.verify_route()
+            self._route_verified = True
         started = time.monotonic()
         try:
-            response = self.transport("POST", "/api/chat", payload, self.timeout)
+            response = self._handler()("POST", "/api/chat", payload, self.timeout)
         except OllamaError:
             raise
         except (OSError, TimeoutError):
