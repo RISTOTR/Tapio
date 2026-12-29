@@ -276,6 +276,10 @@ Ask evidence retrieval.** Finnish bank and Sampo card imports are available. Sum
 remains a placeholder. Gmail has no write permissions; tax output is evidence-driven
 suggestion, not an automatic recorded tax decision.
 
+An opt-in AI-Core knowledge integration exists as a versioned development
+path only; see [docs/phase_12_ai_core_knowledge_integration.md](docs/phase_12_ai_core_knowledge_integration.md).
+It is not activated in the accepted pilot.
+
 For a repository audit, distinguish historical acceptance reports from current
 implementation. Useful priorities are Ask query constraints and evidence traceability,
 current classification authority, source identity/deduplication, append-only recovery,
