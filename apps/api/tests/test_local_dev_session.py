@@ -26,8 +26,9 @@ from tapio.agent.local_dev import (
 from tapio.agent.model import ModelTurn, ToolCall
 from tapio.agent.providers.capability import ProviderCapability, ProviderDisclosure
 from tapio.agent.providers.ollama import LOCAL_PROVIDER_DISCLOSURE, OllamaError
+from tapio.tools.errors import ErrorCode, ToolFailure
 from tapio.tools.registry import Registry, Tool
-from tapio.tools.schemas import Schema
+from tapio.tools.schemas import ScenarioQuery, Schema
 
 _REPO = os.environ.get("TAPIO_AI_CORE_REPO", "")
 
@@ -382,8 +383,182 @@ def test_local_finish_contract():
     assert final.evidence_handles == ["E0"]
     defaulted = LocalFinish.model_validate({"answer": "x"})
     assert defaulted.evidence_handles == [] and defaulted.message_key == "results"
+    assert defaulted.outcome == "ANSWERED"
     with pytest.raises(ValueError):
         LocalFinish.model_validate({"answer": "x", "message_key": "not_a_key"})
+
+
+def test_schema_error_feedback_names_invalid_fields(tmp_path):
+    """A rejected call returns the invalid field paths as corrective
+    feedback, and the turn recovers with a corrected call."""
+    registry = registry_with_tools(tmp_path)
+    model = ScriptedModel(
+        [call("add", a="x", b=1), call("add", a=2, b=3), finish("5", ["E0"])]
+    )
+    with LocalAssistantSession.open(registry, model) as session:
+        result = asyncio.run(session.ask("what is 2+3?"))
+    assert result["status"] == "COMPLETE"
+    rejection = json.loads(model.requests[1][-1]["content"])
+    assert rejection["ok"] is False
+    assert rejection["error"]["code"] == "MODEL_TOOL_SCHEMA_ERROR"
+    assert [entry["path"] for entry in rejection["error"]["fields"]] == ["a"]
+    assert rejection["error"]["fields"][0]["type"]
+
+
+def test_repeated_unsuccessful_calls_are_refused(tmp_path):
+    """After the per-tool failure limit is reached, further calls to the
+    same tool are refused without execution; the turn still completes."""
+    registry = registry_with_tools(tmp_path)
+    model = ScriptedModel(
+        [
+            call("add", a="x", b=0),
+            call("add", a=None, b=0),
+            call("add", a=1, b=1),
+            finish("done", []),
+        ]
+    )
+    with LocalAssistantSession.open(registry, model, max_rounds=6) as session:
+        result = asyncio.run(session.ask("retry?"))
+    assert result["status"] == "COMPLETE"
+    assert "add:REPEATED_UNSUCCESSFUL_CALL" in result["gaps"]
+    # Only the first two attempts reached the registry; the third was
+    # refused locally without a new audit record.
+    assert sum(1 for _ in open(tmp_path / "audit.jsonl")) == 2
+
+
+def test_a_success_resets_the_failure_counters(tmp_path):
+    """New information (a successful tool result) re-opens the tool."""
+    registry = registry_with_tools(tmp_path)
+    model = ScriptedModel(
+        [
+            call("add", a="x", b=0),
+            call("add", a=None, b=0),
+            call("sum_values", values=[1.0]),
+            call("add", a=1, b=1),
+            finish("done", []),
+        ]
+    )
+    with LocalAssistantSession.open(registry, model, max_rounds=6) as session:
+        result = asyncio.run(session.ask("retry after success?"))
+    assert result["status"] == "COMPLETE"
+    assert not any("REPEATED_UNSUCCESSFUL_CALL" in gap for gap in result["gaps"])
+    # Two failures, then a success re-opened the tool for a valid call.
+    assert sum(1 for _ in open(tmp_path / "audit.jsonl")) == 4
+
+
+def test_policy_grounds_relative_dates_in_local_calendar(tmp_path):
+    registry = registry_with_tools(tmp_path)
+    model = ScriptedModel([finish("ok", [])])
+    with LocalAssistantSession.open(registry, model) as session:
+        asyncio.run(session.ask("what is the current contract?"))
+    system = model.requests[0][0]["content"]
+    assert date.today().isoformat() in system
+    assert "never in the latest period present in the data" in system
+    assert "unavailable for that" in system
+
+
+def test_tool_failure_details_reach_the_model(tmp_path):
+    """Safe corrective details (such as a coverage window) flow through to
+    the tool message; record values never do."""
+
+    def refuse(args):
+        raise ToolFailure(
+            ErrorCode.INCOMPLETE_COVERAGE,
+            details={"available_from": "2025-01-01", "available_to": "2025-12-31"},
+        )
+
+    registry = Registry(audit_path=tmp_path / "audit.jsonl")
+    registry.add(Tool("refuse", "Synthetic refusal.", AddInput, AddOutput, refuse))
+    model = ScriptedModel(
+        [call("refuse", a=1, b=2), finish("gap named", [], "missing_evidence")]
+    )
+    with LocalAssistantSession.open(registry, model) as session:
+        result = asyncio.run(session.ask("coverage?"))
+    assert result["status"] == "COMPLETE"
+    payload = json.loads(model.requests[1][-1]["content"])
+    assert payload["error"]["code"] == "INCOMPLETE_COVERAGE"
+    assert payload["error"]["details"]["available_from"] == "2025-01-01"
+
+
+def test_policy_preserves_followup_scope_and_forbids_unsupported_reading(tmp_path):
+    registry = registry_with_tools(tmp_path)
+    model = ScriptedModel([finish("ok", [])])
+    with LocalAssistantSession.open(registry, model) as session:
+        asyncio.run(session.ask("anything?"))
+    system = model.requests[0][0]["content"]
+    assert "follow-up question keeps the subject and period" in system
+    assert "saved comparisons and" in system
+    assert "reduced or standard rate" in system
+
+
+def test_scenario_query_decodes_a_json_encoded_scenario():
+    """A nested argument serialized as a JSON string is normalized
+    deterministically; the computation and provenance are unchanged."""
+    query = ScenarioQuery.model_validate(
+        {
+            "date_from": "2025-01-01",
+            "date_to": "2025-01-31",
+            "scenario": json.dumps(
+                {
+                    "name": "hypothetical",
+                    "import_pricing_type": "fixed",
+                    "fixed_import_price": "0.085",
+                    "supplier_monthly_fee": "2",
+                    "price_basis": "GROSS",
+                    "vat_rate": "25.5",
+                }
+            ),
+        }
+    )
+    assert query.scenario.name == "hypothetical"
+    assert str(query.scenario.fixed_import_price) == "0.085"
+
+
+def test_scenario_query_normalizes_json_numbers_to_decimal_text():
+    """A decimal amount written as a JSON number becomes its shortest
+    decimal representation; the binary-float guard still holds."""
+    query = ScenarioQuery.model_validate(
+        {
+            "date_from": "2025-01-01",
+            "date_to": "2025-01-31",
+            "scenario": {
+                "name": "hypothetical",
+                "import_pricing_type": "fixed",
+                "fixed_import_price": 0.085,
+                "supplier_monthly_fee": 2,
+                "price_basis": "GROSS",
+                "vat_rate": 25.5,
+            },
+        }
+    )
+    assert str(query.scenario.fixed_import_price) == "0.085"
+    assert str(query.scenario.vat_rate) == "25.5"
+
+
+def test_clarification_outcome_is_first_class_and_continues(tmp_path):
+    """A clarification turn is a successful outcome; the owner's reply
+    continues the same investigation without repeating the question."""
+    registry = registry_with_tools(tmp_path)
+    clarification = ModelTurn(
+        call=ToolCall(
+            name=FINISH_NAME,
+            arguments={
+                "answer": "Which month should I price?",
+                "evidence_handles": [],
+                "message_key": "results",
+                "outcome": "CLARIFICATION",
+            },
+        )
+    )
+    model = ScriptedModel([clarification, finish("January 2025", [])])
+    with LocalAssistantSession.open(registry, model) as session:
+        first = asyncio.run(session.ask("what would I save?"))
+        second = asyncio.run(session.ask("January 2025"))
+    assert first["status"] == "COMPLETE"
+    assert first["outcome"] == "CLARIFICATION"
+    assert second["status"] == "COMPLETE"
+    follow_up = model.requests[1]
+    assert {"role": "user", "content": "what would I save?"} in follow_up
 
 
 # --- knowledge-dependent tests (synthetic AI-Core fixture) ----------------

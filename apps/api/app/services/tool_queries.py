@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from decimal import Decimal
 from pathlib import Path
 
-from sqlalchemy import or_, select, text
+from sqlalchemy import func, or_, select, text
 
 from apps.api.app.core.database import SessionLocal
 from apps.api.app.domain.models import (
@@ -25,7 +25,13 @@ from data_pipeline.energy_cost.engine import calculate
 from data_pipeline.energy_cost.scenarios import SupplierScenario, compare
 from data_pipeline.energy_cost.sources import load
 from data_pipeline.energy_cost.spot import read_spot
-from data_pipeline.energy_cost.types import Reading, boundaries, validate_readings
+from data_pipeline.energy_cost.types import (
+    HELSINKI,
+    CostError,
+    Reading,
+    boundaries,
+    validate_readings,
+)
 from data_pipeline.reconcile.invoices import state
 from tapio.tools import finance_schemas as F
 from tapio.tools import schemas as S
@@ -50,6 +56,32 @@ class Queries:
     ):
         self.session_factory = session_factory
         self.spot_path = Path(spot_path)
+
+    @staticmethod
+    def _cost_error(exc):
+        return (
+            ErrorCode.TARIFF_COVERAGE_MISSING
+            if "PRICE_COVERAGE" in str(exc)
+            else ErrorCode.INCOMPLETE_COVERAGE
+        )
+
+    def _measurement_coverage(self, session, metering_point_id=None):
+        """Aggregate coverage window: safe corrective context for a coverage
+        failure, never record values."""
+        query = select(
+            func.min(EnergyReading.timestamp), func.max(EnergyReading.timestamp)
+        ).where(EnergyReading.source_grain == "hourly")
+        if metering_point_id is not None:
+            query = query.where(EnergyReading.metering_point_id == metering_point_id)
+        first, last = session.execute(query).one()
+        return {
+            "available_from": first.astimezone(HELSINKI).date().isoformat() if first else None,
+            "available_to": last.astimezone(HELSINKI).date().isoformat() if last else None,
+            "reason": (
+                "Hourly measurements exist only between these dates; a "
+                "requested period outside the window has no data."
+            ),
+        }
 
     def summarize_finances(self, args):
         t, r = Transaction, TransactionLabelReview
@@ -177,7 +209,13 @@ class Queries:
                 )
                 for r in stored
             ]
-            validate_readings(rows, args.date_from, args.date_to)
+            try:
+                validate_readings(rows, args.date_from, args.date_to)
+            except CostError:
+                raise ToolFailure(
+                    ErrorCode.INCOMPLETE_COVERAGE,
+                    details=self._measurement_coverage(session, ids[0]),
+                ) from None
             return S.EnergySummary(
                 date_from=args.date_from,
                 date_to=args.date_to,
@@ -198,38 +236,61 @@ class Queries:
 
     def cost(self, args):
         with self.session() as session:
-            rows, tariffs, _ = load(session, args.date_from, args.date_to)
-            return self.cost_summary(
-                calculate(rows, tariffs, args.date_from, args.date_to, args.scope)
-            )
+            try:
+                rows, tariffs, _ = load(session, args.date_from, args.date_to)
+                result = calculate(rows, tariffs, args.date_from, args.date_to, args.scope)
+            except CostError as exc:
+                raise ToolFailure(
+                    self._cost_error(exc),
+                    details=self._measurement_coverage(session),
+                ) from None
+            return self.cost_summary(result)
 
     def scenario(self, args):
         with self.session() as session:
-            rows, tariffs, _ = load(session, args.date_from, args.date_to)
-            spot = read_spot(self.spot_path) if args.use_cached_spot else None
-            export = read_spot(self.spot_path) if args.use_cached_export_spot else None
-            supplier = SupplierScenario(args.scenario, spot, export)
-            if args.compare_fixed:
-                fixed = SupplierScenario(args.compare_fixed, export_spot=export)
-                result = compare(
-                    rows, tariffs, args.date_from, args.date_to, fixed, supplier, args.scope
-                )
-                return S.ScenarioSummary(
-                    mode="SCENARIO_COMPARISON",
-                    result=self.cost_summary(result["spot"]),
-                    fixed=self.cost_summary(result["fixed"]),
-                    fixed_minus_spot_eur=result["fixed_minus_spot_eur"],
-                    difference_percent_of_fixed=result["difference_percent_of_fixed"],
-                    break_even_fixed_price_cents_per_kwh=result[
-                        "break_even_fixed_price_cents_per_kwh"
-                    ],
-                    winner=result["winner"],
-                    assumptions=args.scenario,
-                )
-            result = calculate(rows, tariffs, args.date_from, args.date_to, args.scope, supplier)
-            return S.ScenarioSummary(
-                mode="SCENARIO", result=self.cost_summary(result), assumptions=args.scenario
-            )
+            try:
+                rows, tariffs, _ = load(session, args.date_from, args.date_to)
+                spot = read_spot(self.spot_path) if args.use_cached_spot else None
+                export = read_spot(self.spot_path) if args.use_cached_export_spot else None
+                supplier = SupplierScenario(args.scenario, spot, export)
+                if args.compare_fixed:
+                    fixed = SupplierScenario(args.compare_fixed, export_spot=export)
+                    result = compare(
+                        rows,
+                        tariffs,
+                        args.date_from,
+                        args.date_to,
+                        fixed,
+                        supplier,
+                        args.scope,
+                    )
+                    summary = S.ScenarioSummary(
+                        mode="SCENARIO_COMPARISON",
+                        result=self.cost_summary(result["spot"]),
+                        fixed=self.cost_summary(result["fixed"]),
+                        fixed_minus_spot_eur=result["fixed_minus_spot_eur"],
+                        difference_percent_of_fixed=result["difference_percent_of_fixed"],
+                        break_even_fixed_price_cents_per_kwh=result[
+                            "break_even_fixed_price_cents_per_kwh"
+                        ],
+                        winner=result["winner"],
+                        assumptions=args.scenario,
+                    )
+                else:
+                    result = calculate(
+                        rows, tariffs, args.date_from, args.date_to, args.scope, supplier
+                    )
+                    summary = S.ScenarioSummary(
+                        mode="SCENARIO",
+                        result=self.cost_summary(result),
+                        assumptions=args.scenario,
+                    )
+            except CostError as exc:
+                raise ToolFailure(
+                    self._cost_error(exc),
+                    details=self._measurement_coverage(session),
+                ) from None
+            return summary
 
     @staticmethod
     def document(row):

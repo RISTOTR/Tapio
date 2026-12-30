@@ -215,3 +215,76 @@ knowledge, with honest gap reporting and follow-up context preserved.
 Regression coverage for context preservation, finish-rejection
 recovery, transient provider retry and finish pressure was added to
 the local development session suite.
+
+## Interactive evaluation improvements (owner follow-up)
+
+The owner's interactive test completed all 13 questions; basic knowledge
+retrieval and follow-up context worked. The targeted findings were
+addressed inside the versioned development session without redesigning
+the agent, without question-specific hardcoding and without touching the
+accepted pilot, its frozen hashes, the deterministic calculation
+authority or the evidence provenance model. The changes also benefit the
+shared Ask paths that reuse the same tool contracts.
+
+- **Scenario tool contract.** `simulate_energy_scenario` failed repeatedly
+  with `MODEL_TOOL_SCHEMA_ERROR` because the local model serialized the
+  nested `scenario` argument as a JSON string and wrote decimal amounts
+  as JSON numbers. The contract now normalizes both deterministically at
+  the boundary (`ScenarioQuery`): a JSON-encoded string is decoded and a
+  JSON number becomes its shortest decimal representation. The
+  engine's binary-float guard is unchanged and nothing is reinterpreted.
+  The schema descriptions now state the required scenario fields, units
+  and the spot-source rules; `CostQuery.scope` states its exact values.
+- **Corrective feedback and a repeated-failure bound.** A rejected tool
+  call returns structured field paths, error types and schema-derived
+  reasons (never values). After two consecutive unsuccessful calls to
+  one tool in a turn, further calls to that tool are refused without
+  execution until a different tool succeeds (`TOOL_FAILURE_LIMIT`); a
+  success resets the counters. The refusal is recorded as a named gap and
+  the turn still completes.
+- **Temporal grounding.** Every turn's policy states the current local
+  calendar date, and relative expressions ('current', 'this month',
+  'latest') must be grounded in it, never in the latest period present in
+  the data. Coverage failures now carry the aggregate measurement window
+  as safe corrective details, so the model can distinguish "no data for
+  the requested period" from "an alternative period is available" and
+  report both explicitly.
+- **Follow-up consistency.** The policy requires a follow-up to keep the
+  subject and period of the previous turn unless the owner names a new
+  one, and to retrieve relevant saved comparisons and historical evidence
+  before reporting information unavailable, preserving their original
+  assumptions and scope.
+- **First-class outcomes.** `finish_local_answer` carries an `outcome`:
+  ANSWERED, PARTIAL (with clearly named gaps), ALTERNATIVES
+  (plausible evidence-backed alternatives) or CLARIFICATION (one
+  targeted question). A clarification turn is a successful outcome; the
+  owner's reply continues the same investigation without the original
+  question being repeated. The outcome is recorded in the result and in
+  the conversation history.
+- **No unsupported interpretations.** The policy forbids adding an
+  interpretation the source does not make: a document recording
+  VAT-inclusive pricing and a percentage does not establish that the
+  percentage is a reduced or standard rate; the model states what is
+  documented and names the gap.
+
+### Verification
+
+- Hermetic evaluation: 21/21 checks, including schema-feedback recovery,
+  the repeated-failure refusal, local-calendar grounding and the
+  clarification continuation.
+- Full regression suite: 1478 passed, 221 skipped; the 10 failures are
+  identical to the pristine baseline (verified by stashing the changes).
+- Real evaluation (owner-authorized, permanent store + Tapio database):
+  16/16 checks; 6 of 7 questions completed with outcomes recorded (the
+  pristine baseline completed 5 of 7; the comparative-period questions
+  that previously exhausted the rounds now complete with named gaps),
+  warm latency 3–50 s. The remaining unfinished question is the broad
+  evidence-inventory question, which still exhausts the bounded rounds.
+- Multi-turn conversation (owner-authorized, local only, never
+  committed): the current contract is grounded in today's calendar date;
+  the January 2025 hypothetical is computed by the deterministic scenario
+  tool with the tariff-coverage gap named; the savings follow-up stays on
+  January 2025, distinguishes the contract actually in force that month
+  and reports the supplier-scope saving with its limitations; the VAT
+  question correctly refuses to classify the documented percentage
+  without evidence.

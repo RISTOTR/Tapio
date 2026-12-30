@@ -271,6 +271,46 @@ def session_scenario(root):
         check("followup_no_replayed_evidence",
               not any(m.get("role") == "tool" for m in follow_up))
 
+    registry = registry_with_tools(root / "s7")
+    model = ScriptedModel(
+        [call("add", a="x", b=0), call("add", a=None, b=0),
+         call("add", a=1, b=1), finish("done", [])]
+    )
+    with LocalAssistantSession.open(registry, model) as session:
+        result = timed("session_repeated_failures", session.ask("retry?"))
+    check("schema_feedback_names_fields",
+          "fields" in json.loads(model.requests[1][-1]["content"])["error"])
+    check("repeated_failure_refused",
+          "add:REPEATED_UNSUCCESSFUL_CALL" in result["gaps"])
+    check("repeated_failure_still_completes", result["status"] == "COMPLETE")
+
+    registry = registry_with_tools(root / "s8")
+    model = ScriptedModel([finish("ok", [])])
+    with LocalAssistantSession.open(registry, model) as session:
+        timed("session_date_grounding", session.ask("what is current?"))
+    from datetime import date
+
+    system = model.requests[0][0]["content"]
+    check("policy_states_local_calendar_date", date.today().isoformat() in system)
+
+    registry = registry_with_tools(root / "s9")
+    clarification = ModelTurn(
+        call=ToolCall(
+            name=FINISH_NAME,
+            arguments={"answer": "Which month?", "evidence_handles": [],
+                       "message_key": "results", "outcome": "CLARIFICATION"},
+        )
+    )
+    model = ScriptedModel([clarification, finish("January", [])])
+    with LocalAssistantSession.open(registry, model) as session:
+        first = timed("session_clarification", session.ask("what would I save?"))
+        second = timed("session_clarification_followup", session.ask("January"))
+    check("clarification_is_successful_outcome",
+          first["status"] == "COMPLETE" and first["outcome"] == "CLARIFICATION")
+    check("clarification_followup_continues",
+          second["status"] == "COMPLETE"
+          and {"role": "user", "content": "what would I save?"} in model.requests[1])
+
 
 # --- knowledge fixture helpers ------------------------------------------------
 
@@ -383,6 +423,7 @@ def real_scenario(config_path, repo):
                 {
                     "question": index + 1,
                     "status": result["status"],
+                    "outcome": result.get("outcome"),
                     "rounds": result.get("model_rounds"),
                     "citations": len(result.get("citations", [])),
                     "gaps": len(result.get("gaps", [])),

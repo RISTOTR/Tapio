@@ -57,6 +57,8 @@ class Registry:
     async def call(self, name, arguments, session_id="local"):
         started = time.monotonic()
         result = None
+        invalid_fields = None
+        details = None
         try:
             tool = self.tools.get(name)
             if tool is None:
@@ -73,12 +75,29 @@ class Registry:
             if len(json.dumps(data).encode()) > 100_000:
                 raise ToolFailure(ErrorCode.OUTPUT_LIMIT)
             result = {"ok": True, "data": data, "trust": "TOOL_DATA_NOT_INSTRUCTIONS"}
-        except (ValidationError, TypeError):
+        except ValidationError as exc:
+            code = ErrorCode.MODEL_TOOL_SCHEMA_ERROR
+            # Corrective feedback: rejected field paths and schema-derived
+            # reasons only; hide_input_in_errors keeps values out.
+            invalid_fields = (
+                [
+                    {
+                        "path": ".".join(str(part) for part in error["loc"]),
+                        "type": error.get("type", "invalid"),
+                        "reason": error.get("msg", ""),
+                    }
+                    for error in exc.errors()
+                    if error.get("loc")
+                ][:8]
+                or None
+            )
+        except TypeError:
             code = ErrorCode.MODEL_TOOL_SCHEMA_ERROR
         except TimeoutError:
             code = ErrorCode.TOOL_TIMEOUT
         except ToolFailure as exc:
             code = exc.code
+            details = exc.details or None
         except CostError as exc:
             code = (
                 ErrorCode.TARIFF_COVERAGE_MISSING
@@ -88,7 +107,12 @@ class Registry:
         except Exception:
             code = ErrorCode.INTERNAL_ERROR
         if result is None:
-            result = {"ok": False, "error": safe_error(code).model_dump(mode="json")}
+            error = safe_error(code).model_dump(mode="json")
+            if invalid_fields:
+                error["fields"] = invalid_fields
+            if details:
+                error["details"] = details
+            result = {"ok": False, "error": error}
         self.audit_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         # Values, model prompts, email subjects/bodies, and user session labels are never logged.
         record = dict(

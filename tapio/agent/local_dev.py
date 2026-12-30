@@ -21,7 +21,8 @@ import asyncio
 import json
 import re
 from contextlib import ExitStack, contextmanager
-from typing import get_args
+from datetime import date
+from typing import Literal, get_args
 
 from pydantic import Field
 
@@ -48,6 +49,12 @@ HANDLE_PATTERN = re.compile(r"^E(?:0|[1-9][0-9]*)$")
 # question-independent; it never rejects a tool result.
 TOOL_CALL_PRESSURE = 5
 
+# After this many consecutive unsuccessful calls to one tool in a single
+# turn, the session stops executing that tool until a different tool
+# succeeds. Bounded, generic and question-independent; it prevents
+# repeated unsuccessful calls without new information.
+TOOL_FAILURE_LIMIT = 2
+
 LOCAL_DEVELOPMENT_CONFIGURATION = {
     "identifier": "LOCAL_DEV_V1",
     "model": DEFAULT_MODEL,
@@ -59,6 +66,9 @@ LOCAL_DEVELOPMENT_CONFIGURATION = {
 }
 
 FINISH_NAME = "finish_local_answer"
+
+# First-class conversational outcomes of a finished turn.
+Outcome = Literal["ANSWERED", "PARTIAL", "ALTERNATIVES", "CLARIFICATION"]
 
 FINISH_SPEC = {
     "name": FINISH_NAME,
@@ -77,6 +87,16 @@ FINISH_SPEC = {
                 "maxItems": 32,
             },
             "message_key": {"enum": list(get_args(MessageKey))},
+            "outcome": {
+                "enum": list(get_args(Outcome)),
+                "description": (
+                    "ANSWERED when the evidence is sufficient; PARTIAL when "
+                    "answering with clearly named gaps; ALTERNATIVES when "
+                    "presenting plausible evidence-backed alternatives; "
+                    "CLARIFICATION when asking one targeted question whose "
+                    "answer materially changes the response."
+                ),
+            },
         },
         "required": ["answer", "evidence_handles", "message_key"],
         "additionalProperties": False,
@@ -88,6 +108,7 @@ class LocalFinish(Schema):
     answer: str = Field(min_length=1, max_length=8000)
     evidence_handles: list[str] = Field(default_factory=list, max_length=32)
     message_key: MessageKey = "results"
+    outcome: Outcome = "ANSWERED"
 
 
 LOCAL_POLICY = (
@@ -108,7 +129,27 @@ LOCAL_POLICY = (
     "contradictions, verification statuses and "
     "validity periods explicitly. Do not resolve disputes or approve "
     "proposed relationships. An empty result or a missing handle is missing "
-    "evidence, not verified absence."
+    "evidence, not verified absence. "
+    "Ground every relative date expression ('current', 'this month', "
+    "'latest', 'recent') in the current local calendar date given for this "
+    "turn, never in the latest period present in the data. When the period "
+    "asked about has no data, say that the data is unavailable for that "
+    "period and, separately, report any alternative period the evidence "
+    "does cover. A follow-up question keeps the subject and period of the "
+    "previous turn unless the owner names a new one; before reporting "
+    "information unavailable, retrieve the relevant saved comparisons and "
+    "historical evidence for that subject and period, preserving their "
+    "original assumptions and scope. Report only what the evidence states "
+    "and never add an interpretation the source does not make: a document "
+    "recording VAT-inclusive pricing and a percentage does not establish "
+    "that the percentage is a reduced or standard rate; state what is "
+    "documented and name the gap. Choose the finish outcome that matches "
+    "the evidence: ANSWERED when it is sufficient; PARTIAL with clearly "
+    "named gaps when it is not; ALTERNATIVES with supporting evidence when "
+    "plausible evidence-backed alternatives exist; CLARIFICATION with one "
+    "targeted question when the ambiguity materially changes the answer. "
+    "After a CLARIFICATION turn the owner's reply continues the same "
+    "investigation; the original question never needs repeating."
 )
 
 
@@ -263,7 +304,10 @@ class LocalAssistantSession:
             gaps = []
             if self.client is None:
                 gaps.append(self._startup_gap)
-            policy = LOCAL_POLICY
+            policy = (
+                LOCAL_POLICY
+                + f" Today's local calendar date is {date.today().isoformat()}."
+            )
             domains = (self.settings or {}).get("domains")
             if domains:
                 # The trusted configuration is the only source of the scope;
@@ -285,6 +329,7 @@ class LocalAssistantSession:
             provider_retried = False
             tool_calls = 0
             pressured = False
+            failures = {}
             for decision in range(self.max_rounds):
                 try:
                     async with asyncio.timeout(self.model_timeout):
@@ -414,6 +459,7 @@ class LocalAssistantSession:
                                 "content": bounded_tool_content(
                                     {
                                         "answer": final.answer,
+                                        "outcome": final.outcome,
                                         "citations": citations,
                                         "gaps": gaps,
                                     }
@@ -425,6 +471,7 @@ class LocalAssistantSession:
                         "status": "COMPLETE",
                         "answer": final.answer,
                         "message_key": final.message_key,
+                        "outcome": final.outcome,
                         "citations": citations,
                         "gaps": gaps,
                         "model_rounds": decision + 1,
@@ -443,6 +490,38 @@ class LocalAssistantSession:
                         )
                     )
                     continue
+                if failures.get(name, 0) >= TOOL_FAILURE_LIMIT:
+                    # Repeated unsuccessful calls to the same tool without
+                    # new information are refused; the model may use another
+                    # tool or finish with the evidence it has.
+                    gaps.append(f"{name}:REPEATED_UNSUCCESSFUL_CALL")
+                    messages.append(
+                        {
+                            "role": "assistant",
+                            "tool_call": {"name": name, "arguments": turn.call.arguments},
+                        }
+                    )
+                    messages.append(
+                        self._tool_message(
+                            name,
+                            {
+                                "ok": False,
+                                "error": {
+                                    "code": "REPEATED_UNSUCCESSFUL_CALL",
+                                    "message": (
+                                        "This tool already failed "
+                                        f"{TOOL_FAILURE_LIMIT} times this turn. "
+                                        "Do not call it again without new "
+                                        "information: use the earlier error "
+                                        "details, try a different tool, or "
+                                        "finish."
+                                    ),
+                                },
+                            },
+                            None,
+                        )
+                    )
+                    continue
                 result = await self.registry.call(
                     name,
                     turn.call.arguments,
@@ -456,8 +535,13 @@ class LocalAssistantSession:
                         self.clear()
                         raise PermissionError("KNOWLEDGE_ACCESS_DENIED")
                     gaps.append(f"{name}:{code}")
-                elif envelope is None:
-                    gaps.append(f"{name}:TRUNCATED")
+                    failures[name] = failures.get(name, 0) + 1
+                else:
+                    # A successful result is new information: the per-tool
+                    # failure counters start fresh.
+                    failures.clear()
+                    if envelope is None:
+                        gaps.append(f"{name}:TRUNCATED")
                 signature = name + json.dumps(turn.call.arguments, sort_keys=True, default=str)
                 seen[signature] = seen.get(signature, 0) + 1
                 if seen[signature] > 2:

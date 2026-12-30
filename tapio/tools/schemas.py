@@ -1,11 +1,12 @@
 """Provider-neutral, bounded input/output contracts. No ORM or private raw-source fields."""
 
+import json
 from datetime import date
 from decimal import Decimal
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from apps.api.app.domain.enums import (
     BusinessContext,
@@ -19,6 +20,19 @@ from data_pipeline.energy_cost.types import ReviewedSource
 
 class Schema(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+
+def _decimal_text(value):
+    """Normalize JSON numbers deterministically: a binary float becomes its
+    shortest decimal representation, so a money path never receives a
+    binary value and nothing is reinterpreted."""
+    if isinstance(value, float):
+        return str(value)
+    if isinstance(value, dict):
+        return {key: _decimal_text(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_decimal_text(item) for item in value]
+    return value
 
 
 class DateFilter(Schema):
@@ -83,15 +97,63 @@ class EnergySummary(Schema):
 
 
 class CostQuery(Period):
-    scope: Literal["all", "grid", "supplier"] = "all"
+    scope: Literal["all", "grid", "supplier"] = Field(
+        default="all",
+        description=(
+            "'all' = every measured component; 'grid' = grid components only; "
+            "'supplier' = supplier components only. No other values exist."
+        ),
+    )
 
 
 class ScenarioQuery(CostQuery):
-    scenario: ElectricityScenario
-    compare_fixed: ElectricityScenario | None = None
+    @field_validator("scenario", "compare_fixed", mode="before")
+    @classmethod
+    def _decode_encoded_scenario(cls, value):
+        # Local models sometimes serialize a nested argument as a JSON
+        # string and write decimal amounts as JSON numbers; normalize both
+        # deterministically, never reinterpret them.
+        if isinstance(value, str):
+            value = json.loads(value)
+        return _decimal_text(value)
+
+    scenario: ElectricityScenario = Field(
+        description=(
+            "Hypothetical supplier terms priced over the unchanged measured "
+            "profile. Required fields: name, import_pricing_type ('fixed' or "
+            "'spot'), supplier_monthly_fee (EUR per month), price_basis "
+            "('NET' or 'GROSS') and vat_rate (0-100). 'fixed' additionally "
+            "requires fixed_import_price (EUR per kWh) and forbids "
+            "spot_markup_per_kwh; 'spot' requires use_cached_spot=true. "
+            "Export terms: when export_pricing_type is not 'omit', provide "
+            "export_fixed_price (fixed) or export_margin (spot), plus "
+            "export_price_basis and export_vat_rate together; a 'spot' "
+            "export requires use_cached_export_spot=true."
+        ),
+    )
+    compare_fixed: ElectricityScenario | None = Field(
+        default=None,
+        description=(
+            "Optional fixed-import scenario for a direct comparison. Requires "
+            "the main scenario to use import_pricing_type 'spot' and scope "
+            "'all' or 'supplier'; export terms must match."
+        ),
+    )
     # Source is a configured local dataset; no agent-supplied filesystem path.
-    use_cached_spot: bool = False
-    use_cached_export_spot: bool = False
+    use_cached_spot: bool = Field(
+        default=False,
+        description=(
+            "True to price a 'spot' import scenario from the configured local "
+            "spot dataset; a 'spot' scenario without it fails."
+        ),
+    )
+    use_cached_export_spot: bool = Field(
+        default=False,
+        description=(
+            "True to price a 'spot' export scenario from the configured local "
+            "spot dataset."
+        ),
+    )
 
 
 class MonthlyCost(Schema):

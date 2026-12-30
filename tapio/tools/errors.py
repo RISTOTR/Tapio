@@ -30,8 +30,10 @@ class ErrorCode(StrEnum):
 
 
 class ToolFailure(Exception):
-    def __init__(self, code: ErrorCode):
+    def __init__(self, code: ErrorCode, details: dict | None = None):
         self.code = code
+        # Safe corrective context only (aggregate facts, never record values).
+        self.details = details or {}
         super().__init__(code.value)
 
 
