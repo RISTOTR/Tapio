@@ -523,6 +523,26 @@ def test_supplier_scenario_with_explicit_export_terms_needs_no_tariffs():
     assert monthly["scope_total"] == D("57.08")
 
 
+def test_different_contract_terms_give_different_correct_totals():
+    """The same measured profile priced under two synthetic term sets
+    yields two different correct totals; neither term set is assumed to
+    be the contract in force, and a figure from one is never presented
+    as the result under the other."""
+    rs = readings()
+    a = calculate(rs, tariffs(), START, END, "supplier", SupplierScenario(scenario()))
+    b = calculate(
+        rs,
+        tariffs(),
+        START,
+        END,
+        "supplier",
+        SupplierScenario(scenario(fixed_import_price=D(".12"), supplier_monthly_fee=D("3"))),
+    )
+    assert a["monthly"][0]["scope_total"] == D("79.40")
+    assert b["monthly"][0]["scope_total"] == D("92.28")
+    assert a["monthly"][0]["scope_total"] != b["monthly"][0]["scope_total"]
+
+
 def test_coverage_audit():
     rs = readings()
     r = audit(rs, tariffs(), START, END, spot(rs))

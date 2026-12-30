@@ -304,14 +304,25 @@ the accepted pilot are unchanged; the changes are additive and generic.
   it, the policy states it, and a hermetic engine regression test pins
   it (an empty tariff set changes the supplier-scope result, while the
   same inputs fail for a scope that needs grid coverage).
-- **Discrepancy investigation.** The owner's simple calculation differed
-  from the deterministic result. Recomputing every documented input
-  showed the simple figure implies a consumption number that matches
-  neither the measured hourly profile nor either invoice for the period;
-  the deterministic tool figure with its components is the authoritative
-  one. The policy now requires reporting the tool figure with its
-  components and, when the owner's own calculation differs, identifying
-  the input the owner's figure would imply without adopting it.
+- **Discrepancy investigation (corrected).** The first conclusion was
+  wrong: the two figures represented different contract terms, not an
+  arithmetic error and not an undocumented consumption figure. The
+  hypothetical was priced from terms supplied to the simulation, while
+  the owner's figure followed from the human-verified current contract's
+  documented terms; re-pricing the same measured consumption under the
+  verified contract's documented terms reproduces the owner's figure
+  exactly. The pricing inputs were model-supplied scenario arguments:
+  the contract requires both pricing fields, no default exists, and the
+  evaluation fixtures use unrelated synthetic values. The retained
+  structured audit records tool names and result counts but not argument
+  values, so whether the question itself stated the hypothetical terms
+  or they leaked from an earlier turn cannot be distinguished after the
+  fact. The policy now requires every scenario pricing input to be
+  traceable to its source — a price the owner explicitly states as a
+  hypothetical, or the documented terms of a cited contract — and
+  requires a mismatch to be named before a result is presented as the
+  cost under a contract. Owner-defined hypothetical prices remain valid
+  when the owner explicitly states them.
 - **Evidence escalation before asking the owner.** The policy now
   requires escalating through the authorized tools registered for the
   session before asking the owner: deterministic Tapio tools for
@@ -343,8 +354,9 @@ the accepted pilot are unchanged; the changes are additive and generic.
   grid components; the billing-period question is answered from the
   source documents through the deterministic invoice tools without
   asking the owner, distinguishing the invoice date from the billing
-  period; the discrepancy question reports the tool figure as
-  authoritative, identifies the consumption figure the owner's number
-  would imply under both fee interpretations, states that neither
-  matches the measured profile, and declines to adopt the owner's
-  figure.
+  period; the discrepancy question reported the tool figure as
+  authoritative and identified the consumption figure the owner's number
+  would imply, but its conclusion was later corrected: the owner's figure
+  followed from the verified current contract's documented terms, and
+  the policy now requires the input-traceability and mismatch checks
+  described above.

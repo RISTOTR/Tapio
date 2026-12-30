@@ -606,6 +606,23 @@ def test_invoice_billing_periods_are_projected_from_the_source_document():
     assert InvoiceSummary.model_fields["billing_periods"].default_factory() == []
 
 
+def test_policy_traces_scenario_pricing_inputs_to_evidence(tmp_path):
+    """Scenario pricing inputs must be traceable to an explicitly stated
+    hypothetical or a cited contract's documented terms; a mismatch is
+    named before a result is presented as the cost under a contract."""
+    registry = registry_with_tools(tmp_path)
+    model = ScriptedModel([finish("ok", [])])
+    with LocalAssistantSession.open(registry, model) as session:
+        asyncio.run(session.ask("what would this contract cost?"))
+    system = model.requests[0][0]["content"]
+    assert "traceable to its" in system
+    assert "documented terms of a cited contract" in system
+    assert "never reuse" in system
+    assert "name the mismatch and the terms" in system
+    assert "first check whether it" in system
+    assert "different documented contract terms" in system
+
+
 # --- knowledge-dependent tests (synthetic AI-Core fixture) ----------------
 
 

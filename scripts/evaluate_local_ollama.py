@@ -322,6 +322,10 @@ def session_scenario(root):
           "An invoice date is not a billing period" in system)
     check("policy_reports_deterministic_scenario_figures",
           "never requires historical grid tariffs" in system)
+    check("policy_traces_scenario_inputs_to_evidence",
+          "documented terms of a cited contract" in system)
+    check("policy_detects_contract_term_mismatch",
+          "name the mismatch and the terms" in system)
 
 
 # --- knowledge fixture helpers ------------------------------------------------
