@@ -128,7 +128,10 @@ class ScenarioQuery(CostQuery):
             "Export terms: when export_pricing_type is not 'omit', provide "
             "export_fixed_price (fixed) or export_margin (spot), plus "
             "export_price_basis and export_vat_rate together; a 'spot' "
-            "export requires use_cached_export_spot=true."
+            "export requires use_cached_export_spot=true. A scope of "
+            "'supplier' is priced from the measured consumption and these "
+            "terms alone: it never needs historical grid tariffs and grid "
+            "tariff coverage cannot change its result."
         ),
     )
     compare_fixed: ElectricityScenario | None = Field(
@@ -229,6 +232,11 @@ class InvoiceID(Schema):
     invoice_id: UUID
 
 
+class BillingPeriod(Schema):
+    period_start: date | None = None
+    period_end: date | None = None
+
+
 class InvoiceQuery(DateFilter):
     vendor: str | None = Field(default=None, min_length=2, max_length=100)
     invoice_number: str | None = Field(default=None, min_length=1, max_length=100)
@@ -280,6 +288,14 @@ class InvoiceSummary(Schema):
     confirmed_payment_human_contexts: list[str] = Field(default_factory=list)
     candidate_payment_human_contexts: list[str] = Field(default_factory=list)
     tax_treatment: Literal["NOT_DETERMINED"] = "NOT_DETERMINED"
+    billing_periods: list[BillingPeriod] = Field(
+        default_factory=list,
+        description=(
+            "Billing periods documented with the source invoice; empty when "
+            "the source does not document them. An invoice date is not a "
+            "billing period."
+        ),
+    )
 
 
 class ForestryQuery(DateFilter):

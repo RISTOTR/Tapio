@@ -489,6 +489,40 @@ def test_omitted_export_prevents_total():
         )
 
 
+def test_supplier_scenario_needs_no_historical_tariffs():
+    """A supplier-scope hypothetical is priced from the measured profile
+    and the stated terms alone: an empty tariff set changes nothing, while
+    the same inputs fail for a scope that needs grid coverage."""
+    rs = readings()
+    empty = Tariffs([])
+    result = calculate(rs, empty, START, END, "supplier", SupplierScenario(scenario()))
+    monthly = result["monthly"][0]
+    assert monthly["supplier_energy_cost"] == D("74.40")
+    assert monthly["supplier_fixed_cost"] == D("5.00")
+    assert monthly["scope_total"] == D("79.40")
+    assert monthly["grid_transfer_cost"] is None
+    assert result["provenance"] == []
+    with pytest.raises(CostError, match="MISSING_PRICE_COVERAGE"):
+        calculate(rs, empty, START, END, "all", SupplierScenario(scenario()))
+
+
+def test_supplier_scenario_with_explicit_export_terms_needs_no_tariffs():
+    d = scenario(
+        export_pricing_type="fixed",
+        export_fixed_price=D(".04"),
+        export_margin=D(".01"),
+        export_price_basis="GROSS",
+        export_vat_rate=D(0),
+    )
+    result = calculate(
+        readings(export="1"), Tariffs([]), START, END, "supplier", SupplierScenario(d)
+    )
+    monthly = result["monthly"][0]
+    assert monthly["supplier_energy_cost"] == D("74.40")
+    assert monthly["solar_export_credit"] == D("22.32")
+    assert monthly["scope_total"] == D("57.08")
+
+
 def test_coverage_audit():
     rs = readings()
     r = audit(rs, tariffs(), START, END, spot(rs))

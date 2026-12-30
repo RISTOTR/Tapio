@@ -561,6 +561,51 @@ def test_clarification_outcome_is_first_class_and_continues(tmp_path):
     assert {"role": "user", "content": "what would I save?"} in follow_up
 
 
+def test_policy_escalates_before_asking_owner_and_reports_deterministic_figures(tmp_path):
+    """Escalation through authorized tools precedes asking the owner, and
+    a supplier-scope hypothetical is reported from the deterministic tool
+    figure with its components, never from a simple recalculation."""
+    registry = registry_with_tools(tmp_path)
+    model = ScriptedModel([finish("ok", [])])
+    with LocalAssistantSession.open(registry, model) as session:
+        asyncio.run(session.ask("which billing period does the invoice cover?"))
+    system = model.requests[0][0]["content"]
+    assert "Before asking the owner for information, escalate" in system
+    assert "billing periods" in system
+    assert "An invoice date is not a billing period" in system
+    assert "ask one targeted question instead of guessing" in system
+    assert "never requires historical grid tariffs" in system
+    assert "authoritative" in system
+    assert "identify the input the owner's figure would imply" in system
+
+
+def test_invoice_billing_periods_are_projected_from_the_source_document():
+    """Only periods the source document documents are projected; duplicates
+    collapse and undocumentable entries are skipped, never inferred."""
+    from apps.api.app.services.tool_queries import Queries
+    from tapio.tools.schemas import InvoiceSummary
+
+    class Document:
+        document_metadata = {
+            "bill": {
+                "energy": [
+                    {"period_start": "2025-01-01", "period_end": "2025-01-31"},
+                    {"period_start": "2025-01-01", "period_end": "2025-01-31"},
+                    {"period_start": "2024-12-01", "period_end": "2024-12-31"},
+                    {"period_start": "not-a-date", "period_end": None},
+                    {},
+                ]
+            }
+        }
+
+    periods = Queries.billing_periods(Document())
+    assert [(p.period_start, p.period_end) for p in periods] == [
+        (date(2025, 1, 1), date(2025, 1, 31)),
+        (date(2024, 12, 1), date(2024, 12, 31)),
+    ]
+    assert InvoiceSummary.model_fields["billing_periods"].default_factory() == []
+
+
 # --- knowledge-dependent tests (synthetic AI-Core fixture) ----------------
 
 

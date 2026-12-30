@@ -311,6 +311,18 @@ def session_scenario(root):
           second["status"] == "COMPLETE"
           and {"role": "user", "content": "what would I save?"} in model.requests[1])
 
+    registry = registry_with_tools(root / "s10")
+    model = ScriptedModel([finish("ok", [])])
+    with LocalAssistantSession.open(registry, model) as session:
+        timed("session_escalation_policy", session.ask("which billing period?"))
+    system = model.requests[0][0]["content"]
+    check("policy_escalates_before_asking_owner",
+          "Before asking the owner for information, escalate" in system)
+    check("policy_names_billing_period_gap",
+          "An invoice date is not a billing period" in system)
+    check("policy_reports_deterministic_scenario_figures",
+          "never requires historical grid tariffs" in system)
+
 
 # --- knowledge fixture helpers ------------------------------------------------
 

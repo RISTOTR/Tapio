@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 from contextlib import contextmanager
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
 
@@ -330,6 +331,30 @@ class Queries:
             return self.document(row)
 
     @staticmethod
+    def billing_periods(document):
+        """Billing periods documented with the source invoice metadata;
+        never inferred from the invoice date or any other period."""
+        bill = (document.document_metadata or {}).get("bill") or {}
+        entries = bill.get("energy") if isinstance(bill, dict) else None
+        periods, seen = [], set()
+        for entry in entries or []:
+            if not isinstance(entry, dict):
+                continue
+            parsed = []
+            for field in ("period_start", "period_end"):
+                try:
+                    parsed.append(date.fromisoformat(entry[field]) if entry.get(field) else None)
+                except ValueError:
+                    parsed.append(None)
+            if parsed == [None, None]:
+                continue
+            if tuple(parsed) in seen:
+                continue
+            seen.add(tuple(parsed))
+            periods.append(S.BillingPeriod(period_start=parsed[0], period_end=parsed[1]))
+        return periods
+
+    @staticmethod
     def reconciliation(s, invoice):
         if invoice.total_eur is None:
             raise ToolFailure(ErrorCode.INCOMPLETE_COVERAGE)
@@ -426,6 +451,7 @@ class Queries:
             subtotal_eur=row.subtotal_eur,
             vat_eur=row.vat_eur,
             reconciliation=self.reconciliation(s, row),
+            billing_periods=self.billing_periods(doc),
         )
 
     def invoice(self, args):

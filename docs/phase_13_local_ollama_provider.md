@@ -288,3 +288,63 @@ shared Ask paths that reuse the same tool contracts.
   and reports the supplier-scope saving with its limitations; the VAT
   question correctly refuses to classify the documented percentage
   without evidence.
+
+## Second owner follow-up: hypothetical authority and evidence escalation
+
+The owner's next interactive test surfaced two remaining issues, both
+addressed in the same versioned development session. The deterministic
+calculation authority, the evidence provenance model, the permissions and
+the accepted pilot are unchanged; the changes are additive and generic.
+
+- **Supplier-only hypotheticals are independent of grid coverage.** The
+  scenario engine already prices a `supplier`-scope hypothetical from the
+  measured consumption profile and the stated scenario terms alone; no
+  historical grid tariff is ever consulted for that scope. The guarantee
+  is now part of the contract: the `scenario` schema description states
+  it, the policy states it, and a hermetic engine regression test pins
+  it (an empty tariff set changes the supplier-scope result, while the
+  same inputs fail for a scope that needs grid coverage).
+- **Discrepancy investigation.** The owner's simple calculation differed
+  from the deterministic result. Recomputing every documented input
+  showed the simple figure implies a consumption number that matches
+  neither the measured hourly profile nor either invoice for the period;
+  the deterministic tool figure with its components is the authoritative
+  one. The policy now requires reporting the tool figure with its
+  components and, when the owner's own calculation differs, identifying
+  the input the owner's figure would imply without adopting it.
+- **Evidence escalation before asking the owner.** The policy now
+  requires escalating through the authorized tools registered for the
+  session before asking the owner: deterministic Tapio tools for
+  original document and invoice details, knowledge tools for indexed
+  derivatives, lookups, investigations and known gaps, and any
+  mail-retrieval tools registered for the session. When meaningful
+  uncertainty remains after escalation, the session asks one targeted
+  question instead of guessing.
+- **Billing periods are projected from the source document.** The gap
+  that motivated the escalation finding was real: the invoice summary
+  exposed the invoice date but not the billing period, so a period
+  question could not be answered from the deterministic tools.
+  `InvoiceSummary` now carries the billing periods documented with the
+  source invoice (additive, defaulting to empty; undocumentable or
+  malformed entries are skipped, duplicates collapse, and an invoice
+  date is never presented as a billing period). The policy states the
+  same distinction.
+
+### Verification
+
+- Hermetic evaluation: 24/24 checks, including the escalation policy,
+  the billing-period distinction and the supplier-scope independence
+  wording.
+- Full regression suite: the failure set is identical to the pristine
+  baseline (the 10 known pre-existing failures); all new tests pass.
+- Live multi-turn conversation (owner-authorized, local only, never
+  committed): the supplier-only hypothetical completes with the
+  deterministic figure and its explicit components, naming the excluded
+  grid components; the billing-period question is answered from the
+  source documents through the deterministic invoice tools without
+  asking the owner, distinguishing the invoice date from the billing
+  period; the discrepancy question reports the tool figure as
+  authoritative, identifies the consumption figure the owner's number
+  would imply under both fee interpretations, states that neither
+  matches the measured profile, and declines to adopt the owner's
+  figure.
