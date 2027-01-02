@@ -262,6 +262,23 @@ def test_missing_call_gets_one_nudge(tmp_path):
     assert "finish_local_answer" in model.requests[1][-1]["content"]
 
 
+def test_note_interrupted_keeps_subject_for_follow_up(tmp_path):
+    """A cancelled turn keeps its subject, so a follow-up question
+    retains its antecedent even though no answer was produced."""
+    registry = registry_with_tools(tmp_path)
+    model = ScriptedModel([finish("done", [])])
+    with LocalAssistantSession.open(registry, model) as session:
+        session.note_interrupted("what is the tariff?")
+        result = asyncio.run(session.ask("repeat your answer"))
+    assert result["status"] == "COMPLETE"
+    follow_up = model.requests[0]
+    assert {"role": "user", "content": "what is the tariff?"} in follow_up
+    assert any(
+        m.get("role") == "assistant" and "CANCELLED" in m.get("content", "")
+        for m in follow_up
+    )
+
+
 def test_persistent_missing_call_is_invalid(tmp_path):
     registry = registry_with_tools(tmp_path)
     model = ScriptedModel([ModelTurn(), ModelTurn()])

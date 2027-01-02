@@ -269,6 +269,11 @@ class LocalAssistantSession:
         """Drop conversation history; derived evidence is never persisted."""
         self.conversation = []
 
+    def note_interrupted(self, question):
+        """Keep the subject of a cancelled turn in context, so follow-up
+        questions retain their antecedent."""
+        self._remember(question, "CANCELLED")
+
     def _remember(self, question, status):
         """Keep a turn's subject in context when it ended unfinished, so
         follow-up questions retain their antecedent."""

@@ -360,3 +360,67 @@ the accepted pilot are unchanged; the changes are additive and generic.
   followed from the verified current contract's documented terms, and
   the policy now requires the input-traceability and mismatch checks
   described above.
+
+## Graphical local Ask (pilot workspace)
+
+### Scope and architecture
+
+The versioned LOCAL_DEV_V1 session is now available in the graphical Ask
+workspace in addition to the interactive REPL. The integration is
+additive: `tapio/pilot/local_ask.py` holds one long-lived local session
+behind the loopback pilot API and reuses the existing boundaries
+unchanged — the verified local Ollama route, Tapio's deterministic
+registry tools, the optional AI-Core knowledge boundary and the shared
+evidence ledger. The accepted OpenAI configuration, its frozen hashes
+and the frozen baseline are untouched, and the accepted engine path
+never reads the local session.
+
+- `GET /pilot/local/status` — provider, verified-route and knowledge
+  configuration state; never carries question or answer content.
+- `POST /pilot/local/ask` — one bounded, cancellable turn; returns the
+  answer, conversational outcome, evidence citations, named gaps,
+  rounds and latency.
+- `POST /pilot/local/new` — discards the local conversation.
+- `POST /pilot/local/cancel` — cancels the in-flight turn; the cancelled
+  turn keeps its subject so follow-ups retain their antecedent.
+
+The Ask page offers a provider choice (local Qwen4 preferred; the
+accepted OpenAI engine remains selectable). Switching providers resets
+the visible conversation and discards the server-side local
+conversation, so no private context is carried across providers. All
+routes stay behind the existing loopback-only, pilot-mode gate. Newly
+imported transactions are visible to the assistant on the next
+question: the deterministic tools open a fresh read-only database
+session per query.
+
+### Launch
+
+```bash
+# terminal 1: local inference
+ollama serve
+
+# terminal 2: pilot workspace with the knowledge boundary
+TAPIO_AI_CORE_MCP_CONFIG=~/.ai-core/mcp/tapio.json \
+TAPIO_AI_CORE_REPO=~/Developer/AI-Core \
+  scripts/start_pilot.sh
+# open http://127.0.0.1:8011/app/ask and choose "Local Qwen4"
+```
+
+Without the knowledge environment variables the session runs with
+deterministic tools only and reports the knowledge gap explicitly.
+
+### Verification
+
+- Hermetic: `apps/api/tests/test_local_ask.py` covers response mapping,
+  follow-up context, new-conversation reset, cancellation, cloud-model
+  refusal, pilot-mode gating and content-free status; the session suite
+  covers the interrupted-turn hook. Hermetic evaluation: 26/26 checks.
+- Live evaluation against the running verified route: 5/5 checks.
+- Full regression suite: the failure set is identical to the pristine
+  baseline (11 known pre-existing failures); all new tests pass.
+- Owner-authorized local real-data testing through the graphical
+  endpoint (aggregate results only, never committed): a multi-turn
+  conversation completed with deterministic and knowledge citations;
+  the cancel and new-conversation controls behaved as specified; one
+  compound comparison question exhausted the bounded rounds and was
+  reported as MAX_ROUNDS rather than an invented answer.

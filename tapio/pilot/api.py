@@ -1,6 +1,7 @@
 """Loopback-only workspace with bounded evidence and explicitly gated review."""
 
 import logging
+import re
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlparse
@@ -17,6 +18,7 @@ from tapio.importing.api import router as import_router
 from tapio.pilot.config import require_mode
 from tapio.pilot.contracts import Ask, Feedback, PilotResponse
 from tapio.pilot.corrections import router as correction_router
+from tapio.pilot.local_ask import LocalAskRequest, LocalAskResponse, get_local_ask
 from tapio.pilot.diagnostics import exception_detail
 from tapio.pilot.health import DATABASE_HELP, database_available
 from tapio.pilot.service import Pilot
@@ -115,6 +117,59 @@ def feedback(session_id: UUID, body: Feedback):
     except Exception:
         raise HTTPException(503, "Private feedback storage unavailable.") from None
     return {"saved": True, "source_data_changed": False}
+
+
+# Local development assistant (LOCAL_DEV_V1); additive to the accepted path.
+
+
+@app.get("/pilot/local/status")
+async def local_status():
+    try:
+        return await get_local_ask().status()
+    except Exception:
+        # Structured, content-free metadata only; never traceback or content.
+        return JSONResponse(
+            {"status": "LOCAL_ASK_UNAVAILABLE", "detail": "Local assistant unavailable."},
+            status_code=503,
+        )
+
+
+@app.post("/pilot/local/ask", response_model=LocalAskResponse)
+async def local_ask(body: LocalAskRequest):
+    question = body.question.strip()
+    if not question:
+        raise HTTPException(422, "Please enter a question.")
+    try:
+        return await get_local_ask().ask(question)
+    except PermissionError:
+        raise HTTPException(
+            403, "Private context is not authorized for this provider."
+        ) from None
+    except ValueError as exc:
+        code = str(exc)
+        if not re.fullmatch(r"[A-Z][A-Z0-9_]{2,63}", code):
+            code = "INVALID_LOCAL_REQUEST"
+        raise HTTPException(422, f"Local request was rejected ({code}).") from None
+    except Exception as exc:
+        # Storage/bootstrap failures cannot always be written to private history.
+        # Emit only safe structured metadata, never str(exc), SQL or content.
+        logging.getLogger(__name__).error(
+            "Local ask unavailable: %s", exception_detail(exc, "LOCAL_ASK", debug=True)
+        )
+        raise HTTPException(
+            503,
+            "The local assistant is unavailable. The accepted engine is unchanged.",
+        ) from None
+
+
+@app.post("/pilot/local/new")
+def local_new():
+    return get_local_ask().new_conversation()
+
+
+@app.post("/pilot/local/cancel")
+def local_cancel():
+    return get_local_ask().cancel()
 
 
 @app.get("/pilot/metrics")
